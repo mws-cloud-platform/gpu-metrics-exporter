@@ -26,7 +26,7 @@ SIGN_KEY       ?=
 VERIFY_KEY     ?=
 CHECK_ATTEST_VERSION = case "$(ATTEST_VERSION)" in ''|*[!0-9]*) echo "error: ATTEST_VERSION must be a non-negative integer (see the ATTEST_VERSION file), not '$(ATTEST_VERSION)'" >&2; exit 1;; esac
 
-.PHONY: gpu-metrics-exporter gpu-metrics-receiver docker-build docker-image sign verify-signature deb package docker-test fmt vet lint test cover clean
+.PHONY: gpu-metrics-exporter gpu-metrics-receiver docker-build docker-image sign verify-signature deb package docker-package docker-test fmt vet lint test cover clean
 
 docker-image:
 	docker build --platform linux/amd64 --build-arg VERSION=$(VERSION) --target exporter -f $(DOCKERFILE) -t $(DOCKER_IMAGE_NAME) .
@@ -69,6 +69,7 @@ verify-signature:
 
 
 # Build both .deb packages from bin/ via dpkg-deb + the debian/*/DEBIAN templates.
+# Packaging also runs in Docker, so this target works on macOS without dpkg-deb.
 # With SIGN_KEY set, the exporter is signed before it is packaged.
 deb: docker-build
 ifneq ($(strip $(SIGN_KEY)),)
@@ -76,15 +77,24 @@ ifneq ($(strip $(SIGN_KEY)),)
 else
 	@echo "warning: SIGN_KEY is not set, packaging an unsigned gpu-metrics-exporter" >&2
 endif
-	$(MAKE) package
+	$(MAKE) docker-package
 
 
-# Package bin/ as it stands, without rebuilding it: the release job signs
-# between docker-build and this, so the key is only around for that one step.
+# Package bin/ as it stands on the host, without rebuilding it: the release job
+# signs between docker-build and this, so the key is only around for that one step.
 package:
 	@mkdir -p $(DIST_DIR)
 	scripts/build-deb.sh gpu-metrics-exporter "$(VERSION)"
 	scripts/build-deb.sh gpu-metrics-receiver "$(VERSION)"
+
+
+# Package bin/ inside the image made by docker-build. The source mount supplies
+# the packaging templates and binaries; dist/ is written back to the host.
+docker-package:
+	@mkdir -p $(DIST_DIR)
+	docker run --rm --platform linux/amd64 \
+		-v "$(CURDIR)":/src -w /src \
+		$(IMAGE_NAME) sh -c 'scripts/build-deb.sh gpu-metrics-exporter "$(VERSION)" && scripts/build-deb.sh gpu-metrics-receiver "$(VERSION)"'
 
 
 docker-test:

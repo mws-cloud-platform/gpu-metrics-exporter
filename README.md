@@ -625,11 +625,13 @@ make docker-build
 ```
 This produces two Linux amd64 binaries: `bin/gpu-metrics-exporter` and `bin/gpu-metrics-receiver`.
 
-To build `.deb` packages (requires the binaries first, or just run `make deb` which builds them):
+To build `.deb` packages (including on macOS, without installing `dpkg-deb`):
 ```bash
 make deb VERSION=2026.06.08-2
 ```
-This writes `dist/gpu-metrics-exporter_<version>_amd64.deb` and `dist/gpu-metrics-receiver_<version>_amd64.deb`. If `VERSION` is omitted, it falls back to `git describe --tags --always`.
+Both the binaries and the packages are built in Docker. This writes `dist/gpu-metrics-exporter_<version>_amd64.deb` and `dist/gpu-metrics-receiver_<version>_amd64.deb`. If `VERSION` is omitted, it falls back to `git describe --tags --always`.
+
+After `make docker-build`, `make docker-package` packages the existing binaries in Docker without rebuilding them. `make package` is the host-side equivalent used by CI and requires local `dpkg-deb`.
 
 The pci-attest device accepts payloads only from a signed exporter (an unsigned
 one runs normally, but the device ignores it). Signing patches the manifest into
