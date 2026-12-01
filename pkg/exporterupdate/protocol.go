@@ -1,6 +1,7 @@
 package exporterupdate
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 
@@ -14,6 +15,7 @@ const (
 
 	requestHeaderSize  = 24
 	responseHeaderSize = 28
+	metadataHeaderSize = 44
 	maxResponsePayload = 64*1024 - responseHeaderSize
 
 	// MaxChunkSize leaves ample room for the response header inside the common
@@ -44,6 +46,33 @@ const (
 	StatusUnavailable
 	StatusInternal
 )
+
+type requestHeader struct {
+	Magic    uint32
+	Version  uint16
+	Command  Command
+	Offset   uint64
+	Length   uint32
+	Reserved uint32
+}
+
+type responseHeader struct {
+	Magic    uint32
+	Version  uint16
+	Status   Status
+	Command  Command
+	Flags    uint16
+	Offset   uint64
+	Length   uint32
+	Reserved uint32
+}
+
+type metadataHeader struct {
+	Size        uint64
+	SHA256      [32]byte
+	VersionSize uint16
+	Reserved    uint16
+}
 
 // Request asks for the served package metadata or a byte range. Length is a
 // maximum for Read: the server clamps it to MaxChunkSize and the remaining file.
@@ -86,33 +115,37 @@ func IsRequestFrame(data []byte) bool {
 }
 
 func WriteRequest(conn *common.VsockConn, req Request) error {
-	buf := make([]byte, requestHeaderSize)
-	binary.BigEndian.PutUint32(buf[0:4], requestMagic)
-	binary.BigEndian.PutUint16(buf[4:6], protocolVersion)
-	binary.BigEndian.PutUint16(buf[6:8], uint16(req.Command))
-	binary.BigEndian.PutUint64(buf[8:16], req.Offset)
-	binary.BigEndian.PutUint32(buf[16:20], req.Length)
-	return conn.SendData(buf)
+	var buf bytes.Buffer
+	if err := binary.Write(&buf, binary.BigEndian, requestHeader{
+		Magic:   requestMagic,
+		Version: protocolVersion,
+		Command: req.Command,
+		Offset:  req.Offset,
+		Length:  req.Length,
+	}); err != nil {
+		return fmt.Errorf("encode update request: %w", err)
+	}
+	return conn.SendData(buf.Bytes())
 }
 
 func ParseRequest(data []byte) (Request, error) {
 	if len(data) != requestHeaderSize {
 		return Request{}, fmt.Errorf("update request is %d bytes, want %d", len(data), requestHeaderSize)
 	}
-	if binary.BigEndian.Uint32(data[0:4]) != requestMagic {
+	var hdr requestHeader
+	if err := binary.Read(bytes.NewReader(data), binary.BigEndian, &hdr); err != nil {
+		return Request{}, fmt.Errorf("decode update request: %w", err)
+	}
+	if hdr.Magic != requestMagic {
 		return Request{}, fmt.Errorf("invalid update request magic")
 	}
-	if got := binary.BigEndian.Uint16(data[4:6]); got != protocolVersion {
-		return Request{}, fmt.Errorf("unsupported update protocol version %d", got)
+	if hdr.Version != protocolVersion {
+		return Request{}, fmt.Errorf("unsupported update protocol version %d", hdr.Version)
 	}
-	if binary.BigEndian.Uint32(data[20:24]) != 0 {
+	if hdr.Reserved != 0 {
 		return Request{}, fmt.Errorf("update request reserved field is not zero")
 	}
-	req := Request{
-		Command: Command(binary.BigEndian.Uint16(data[6:8])),
-		Offset:  binary.BigEndian.Uint64(data[8:16]),
-		Length:  binary.BigEndian.Uint32(data[16:20]),
-	}
+	req := Request{Command: hdr.Command, Offset: hdr.Offset, Length: hdr.Length}
 	switch req.Command {
 	case CommandGetVersion:
 		if req.Offset != 0 || req.Length != 0 {
@@ -135,17 +168,25 @@ func WriteResponse(conn *common.VsockConn, resp Response) error {
 	if resp.Status != StatusOK && len(resp.Payload) > maxErrorSize {
 		return fmt.Errorf("update error response is too large: %d", len(resp.Payload))
 	}
-	buf := make([]byte, responseHeaderSize)
-	binary.BigEndian.PutUint32(buf[0:4], responseMagic)
-	binary.BigEndian.PutUint16(buf[4:6], protocolVersion)
-	binary.BigEndian.PutUint16(buf[6:8], uint16(resp.Status))
-	binary.BigEndian.PutUint16(buf[8:10], uint16(resp.Command))
+	var flags uint16
 	if resp.EOF {
-		binary.BigEndian.PutUint16(buf[10:12], responseFlagEOF)
+		flags = responseFlagEOF
 	}
-	binary.BigEndian.PutUint64(buf[12:20], resp.Offset)
-	binary.BigEndian.PutUint32(buf[20:24], uint32(len(resp.Payload)))
-	return conn.SendData(append(buf, resp.Payload...))
+	var buf bytes.Buffer
+	buf.Grow(responseHeaderSize + len(resp.Payload))
+	if err := binary.Write(&buf, binary.BigEndian, responseHeader{
+		Magic:   responseMagic,
+		Version: protocolVersion,
+		Status:  resp.Status,
+		Command: resp.Command,
+		Flags:   flags,
+		Offset:  resp.Offset,
+		Length:  uint32(len(resp.Payload)),
+	}); err != nil {
+		return fmt.Errorf("encode update response: %w", err)
+	}
+	_, _ = buf.Write(resp.Payload)
+	return conn.SendData(buf.Bytes())
 }
 
 func ReadResponse(conn *common.VsockConn) (Response, error) {
@@ -156,28 +197,31 @@ func ReadResponse(conn *common.VsockConn) (Response, error) {
 	if len(data) < responseHeaderSize {
 		return Response{}, fmt.Errorf("update response is %d bytes, shorter than its header", len(data))
 	}
-	if binary.BigEndian.Uint32(data[0:4]) != responseMagic {
+	var hdr responseHeader
+	if err := binary.Read(bytes.NewReader(data), binary.BigEndian, &hdr); err != nil {
+		return Response{}, fmt.Errorf("decode update response: %w", err)
+	}
+	if hdr.Magic != responseMagic {
 		return Response{}, fmt.Errorf("invalid update response magic")
 	}
-	if got := binary.BigEndian.Uint16(data[4:6]); got != protocolVersion {
-		return Response{}, fmt.Errorf("unsupported update response protocol %d", got)
+	if hdr.Version != protocolVersion {
+		return Response{}, fmt.Errorf("unsupported update response protocol %d", hdr.Version)
 	}
-	flags := binary.BigEndian.Uint16(data[10:12])
-	if flags&^responseFlagEOF != 0 {
-		return Response{}, fmt.Errorf("update response has unknown flags %#x", flags)
+	if hdr.Flags&^responseFlagEOF != 0 {
+		return Response{}, fmt.Errorf("update response has unknown flags %#x", hdr.Flags)
 	}
-	if binary.BigEndian.Uint32(data[24:28]) != 0 {
+	if hdr.Reserved != 0 {
 		return Response{}, fmt.Errorf("update response reserved field is not zero")
 	}
-	length := int(binary.BigEndian.Uint32(data[20:24]))
+	length := int(hdr.Length)
 	if length > maxResponsePayload || len(data) != responseHeaderSize+length {
 		return Response{}, fmt.Errorf("update response length %d does not match frame size %d", length, len(data))
 	}
 	resp := Response{
-		Status:  Status(binary.BigEndian.Uint16(data[6:8])),
-		Command: Command(binary.BigEndian.Uint16(data[8:10])),
-		EOF:     flags&responseFlagEOF != 0,
-		Offset:  binary.BigEndian.Uint64(data[12:20]),
+		Status:  hdr.Status,
+		Command: hdr.Command,
+		EOF:     hdr.Flags&responseFlagEOF != 0,
+		Offset:  hdr.Offset,
 		Payload: data[responseHeaderSize:],
 	}
 	switch resp.Status {
@@ -195,31 +239,38 @@ func encodeMetadata(meta Metadata) ([]byte, error) {
 	if err := validateMetadata(meta); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 44+len(meta.Version))
-	binary.BigEndian.PutUint64(buf[0:8], uint64(meta.Size))
-	copy(buf[8:40], meta.SHA256[:])
-	binary.BigEndian.PutUint16(buf[40:42], uint16(len(meta.Version)))
-	copy(buf[44:], meta.Version)
-	return buf, nil
+	var buf bytes.Buffer
+	buf.Grow(metadataHeaderSize + len(meta.Version))
+	if err := binary.Write(&buf, binary.BigEndian, metadataHeader{
+		Size:        uint64(meta.Size),
+		SHA256:      meta.SHA256,
+		VersionSize: uint16(len(meta.Version)),
+	}); err != nil {
+		return nil, fmt.Errorf("encode update metadata: %w", err)
+	}
+	_, _ = buf.WriteString(meta.Version)
+	return buf.Bytes(), nil
 }
 
 func decodeMetadata(data []byte) (Metadata, error) {
-	if len(data) < 44 {
+	if len(data) < metadataHeaderSize {
 		return Metadata{}, fmt.Errorf("metadata response is too short: %d", len(data))
 	}
-	if binary.BigEndian.Uint16(data[42:44]) != 0 {
+	var hdr metadataHeader
+	if err := binary.Read(bytes.NewReader(data), binary.BigEndian, &hdr); err != nil {
+		return Metadata{}, fmt.Errorf("decode update metadata: %w", err)
+	}
+	if hdr.Reserved != 0 {
 		return Metadata{}, fmt.Errorf("metadata reserved field is not zero")
 	}
-	versionSize := int(binary.BigEndian.Uint16(data[40:42]))
-	if versionSize == 0 || versionSize > MaxVersionSize || len(data) != 44+versionSize {
+	versionSize := int(hdr.VersionSize)
+	if versionSize == 0 || versionSize > MaxVersionSize || len(data) != metadataHeaderSize+versionSize {
 		return Metadata{}, fmt.Errorf("invalid metadata version length %d for payload %d", versionSize, len(data))
 	}
-	size := binary.BigEndian.Uint64(data[0:8])
-	if size > uint64(MaxPackageSize) {
-		return Metadata{}, fmt.Errorf("package size %d exceeds %d", size, MaxPackageSize)
+	if hdr.Size > uint64(MaxPackageSize) {
+		return Metadata{}, fmt.Errorf("package size %d exceeds %d", hdr.Size, MaxPackageSize)
 	}
-	meta := Metadata{Version: string(data[44:]), Size: int64(size)}
-	copy(meta.SHA256[:], data[8:40])
+	meta := Metadata{Version: string(data[metadataHeaderSize:]), Size: int64(hdr.Size), SHA256: hdr.SHA256}
 	if err := validateMetadata(meta); err != nil {
 		return Metadata{}, err
 	}
