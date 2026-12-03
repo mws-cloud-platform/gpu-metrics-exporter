@@ -133,6 +133,17 @@ func (u *Updater) Update(ctx context.Context) error {
 			"Install the initial .deb by hand first", packageName, err)
 	}
 
+	if u.Auto {
+		before, err := u.unitState(serviceName)
+		if err != nil {
+			return err
+		}
+		if before.stopped() {
+			u.printf("%s is stopped (%s): auto-update leaves a stopped exporter alone\n", serviceName, before)
+			return nil
+		}
+	}
+
 	candidate, err := u.source.GetMetadata(ctx)
 	if err != nil {
 		return err

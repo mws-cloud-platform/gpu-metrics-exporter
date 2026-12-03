@@ -766,6 +766,7 @@ func TestUpdateAutoLeavesStoppedServiceAlone(t *testing.T) {
 	m := newMachine(t, oldTag, false, false) // a Kubernetes node: the DaemonSet runs the exporter
 	before := m.unit
 	gh := newFakeHost(newTag)
+	gh.metadataErr = errors.New("receiver unavailable")
 	u, out := newTestUpdater(t, m, gh)
 	u.Auto = true
 	if err := u.Update(context.Background()); err != nil {
@@ -774,8 +775,9 @@ func TestUpdateAutoLeavesStoppedServiceAlone(t *testing.T) {
 	if !strings.Contains(out.String(), "leaves a stopped exporter alone") {
 		t.Errorf("output does not say why it skipped:\n%s", out)
 	}
-	if gh.downloads.Load() != 0 || len(m.installed) != 0 || m.unit != before {
-		t.Errorf("skipped, yet downloaded %d, installed %d, service %s -> %s", gh.downloads.Load(), len(m.installed), before, m.unit)
+	if gh.apiCalls.Load() != 0 || gh.downloads.Load() != 0 || len(m.installed) != 0 || m.unit != before {
+		t.Errorf("skipped, yet contacted host %d times, downloaded %d, installed %d, service %s -> %s",
+			gh.apiCalls.Load(), gh.downloads.Load(), len(m.installed), before, m.unit)
 	}
 }
 
