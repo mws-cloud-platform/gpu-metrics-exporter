@@ -26,7 +26,7 @@ SIGN_KEY       ?=
 VERIFY_KEY     ?=
 CHECK_ATTEST_VERSION = case "$(ATTEST_VERSION)" in ''|*[!0-9]*) echo "error: ATTEST_VERSION must be a non-negative integer (see the ATTEST_VERSION file), not '$(ATTEST_VERSION)'" >&2; exit 1;; esac
 
-.PHONY: gpu-metrics-exporter gpu-metrics-receiver docker-build docker-image sign verify-signature deb package docker-package docker-test fmt vet lint test cover clean
+.PHONY: gpu-metrics-exporter gpu-metrics-receiver docker-build docker-image sign verify-signature deb package docker-package docker-test e2e fmt vet lint test cover clean
 
 docker-image:
 	docker build --platform linux/amd64 --build-arg VERSION=$(VERSION) --target exporter -f $(DOCKERFILE) -t $(DOCKER_IMAGE_NAME) .
@@ -100,6 +100,10 @@ docker-package:
 docker-test:
 	docker build --platform linux/amd64 -f $(DOCKERFILE) --target builder -t $(IMAGE_NAME)-test .
 	docker run --rm --platform linux/amd64 $(IMAGE_NAME)-test go test -v -count=1 ./...
+
+
+e2e:
+	tests/e2e/run.sh
 
 
 fmt:

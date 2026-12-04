@@ -394,3 +394,81 @@ func TestWriteDeadlineExpiredBeforeWrite(t *testing.T) {
 		t.Fatalf("Write with expired SetDeadline = %v, want deadline exceeded", err)
 	}
 }
+
+func TestReadRetriesEINTR(t *testing.T) {
+	sender, receiver := newSocketpairConns(t)
+	calls := 0
+	receiver.readFn = func(fd int, b []byte) (int, error) {
+		calls++
+		if calls == 1 {
+			return 0, unix.EINTR
+		}
+		return unix.Read(fd, b)
+	}
+	if _, err := sender.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1)
+	n, err := receiver.Read(buf)
+	if err != nil || n != 1 || !bytes.Equal(buf, []byte("x")) {
+		t.Fatalf("Read = %d, %v, %q; want 1, nil, x", n, err, buf)
+	}
+	if calls != 2 {
+		t.Fatalf("read called %d times, want 2", calls)
+	}
+}
+
+func TestReadEINTRHonoursDeadline(t *testing.T) {
+	sender, receiver := newSocketpairConns(t)
+	_ = sender
+	calls := 0
+	receiver.readFn = func(fd int, b []byte) (int, error) {
+		calls++
+		if calls == 1 {
+			return 0, unix.EINTR
+		}
+		return unix.Read(fd, b)
+	}
+	if err := receiver.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := receiver.RecvData()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("RecvData error = %v, want deadline exceeded", err)
+		}
+		if calls < 2 {
+			t.Fatalf("read called %d times, want the EINTR retry", calls)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("EINTR retry did not honour the read deadline")
+	}
+}
+
+func TestWriteRetriesEINTR(t *testing.T) {
+	sender, receiver := newSocketpairConns(t)
+	calls := 0
+	sender.writeFn = func(fd int, b []byte) (int, error) {
+		calls++
+		if calls == 1 {
+			return 0, unix.EINTR
+		}
+		return unix.Write(fd, b)
+	}
+	n, err := sender.Write([]byte("x"))
+	if err != nil || n != 1 {
+		t.Fatalf("Write = %d, %v; want 1, nil", n, err)
+	}
+	buf := make([]byte, 1)
+	if _, err := receiver.Read(buf); err != nil || !bytes.Equal(buf, []byte("x")) {
+		t.Fatalf("Read = %q, %v; want x, nil", buf, err)
+	}
+	if calls != 2 {
+		t.Fatalf("write called %d times, want 2", calls)
+	}
+}

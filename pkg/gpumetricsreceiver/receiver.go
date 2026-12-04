@@ -25,20 +25,24 @@ import (
 // (by peer CID). ReadTimeout bounds how long a single framed read may block
 // before the connection is dropped, so a guest that opens a connection and then
 // stalls cannot pin a goroutine and fd. WriteTimeout does the same for update
-// responses to a guest that stops reading.
+// responses to a guest that stops reading. MetricsPerSecond and
+// UpdateRequestsPerSecond bound each CID across reconnections, with a
+// one-second token-bucket burst.
 //
-// For all four, a zero value means "use the default" — NewGpuMetricsReceiver
+// For all six, a zero value means "use the default" — NewGpuMetricsReceiver
 // substitutes one, so an under-specified config is still bounded against
 // untrusted guests. Pass a negative value to disable a limit outright; that is
 // the only way to opt out, and it should be a deliberate choice.
 type GpuMetricsReceiverConfig struct {
-	ListenPort           int
-	Log                  *zap.Logger
-	MetricsConsumer      GpuMetricsConsumer
-	MaxConnections       int
-	MaxConnectionsPerCID int
-	ReadTimeout          time.Duration
-	WriteTimeout         time.Duration
+	ListenPort              int
+	Log                     *zap.Logger
+	MetricsConsumer         GpuMetricsConsumer
+	MaxConnections          int
+	MaxConnectionsPerCID    int
+	ReadTimeout             time.Duration
+	WriteTimeout            time.Duration
+	MetricsPerSecond        int
+	UpdateRequestsPerSecond int
 	// ExporterDebPath and ExporterVersion enable host-side package updates.
 	// They must be set together; both empty serves metrics only. The version is
 	// supplied by the operator because the receiver never parses the .deb or
@@ -65,12 +69,13 @@ type GpuMetricsReceiver struct {
 	readTimeout          time.Duration
 	writeTimeout         time.Duration
 	updateServer         *exporterupdate.Server
+	metricsLimiter       *cidRateLimiter
+	updateLimiter        *cidRateLimiter
 }
 
 // NewGpuMetricsReceiver constructs a receiver from config. Zero-valued
 // resource limits are replaced with defaults so a misconfigured receiver still
-// bounds untrusted guest connections; negative values are left alone and read
-// as "no limit" at the enforcement sites, which all test for > 0.
+// bounds untrusted guest connections; a negative value disables its limit.
 func NewGpuMetricsReceiver(config GpuMetricsReceiverConfig) *GpuMetricsReceiver {
 	log := config.Log.With(zap.String("component", "gpu-metrics-receiver"))
 	if config.MaxConnections == 0 {
@@ -85,6 +90,12 @@ func NewGpuMetricsReceiver(config GpuMetricsReceiverConfig) *GpuMetricsReceiver 
 	if config.WriteTimeout == 0 {
 		config.WriteTimeout = defaultWriteTimeout
 	}
+	if config.MetricsPerSecond == 0 {
+		config.MetricsPerSecond = defaultMetricsPerSecond
+	}
+	if config.UpdateRequestsPerSecond == 0 {
+		config.UpdateRequestsPerSecond = defaultUpdateRequestsPerSecond
+	}
 	r := &GpuMetricsReceiver{
 		log:                  log,
 		config:               config,
@@ -95,6 +106,8 @@ func NewGpuMetricsReceiver(config GpuMetricsReceiverConfig) *GpuMetricsReceiver 
 		maxConnectionsPerCID: config.MaxConnectionsPerCID,
 		readTimeout:          config.ReadTimeout,
 		writeTimeout:         config.WriteTimeout,
+		metricsLimiter:       newCIDRateLimiter(config.MetricsPerSecond),
+		updateLimiter:        newCIDRateLimiter(config.UpdateRequestsPerSecond),
 	}
 	r.stopping.Store(0)
 	return r
@@ -104,12 +117,16 @@ func NewGpuMetricsReceiver(config GpuMetricsReceiverConfig) *GpuMetricsReceiver 
 // leaves them at zero. They are conservative: one VM should not need dozens of
 // simultaneous exporter connections, and a frame must arrive well within a
 // minute. WriteTimeout likewise stops a guest that no longer reads an update
-// response from pinning a serving goroutine.
+// response from pinning a serving goroutine. Normal metrics ticks need far less
+// than four frames a second; 64 update requests a second still download a
+// maximum-size package in about 17 seconds.
 const (
-	defaultMaxConnections       = 64
-	defaultMaxConnectionsPerCID = 4
-	defaultReadTimeout          = 60 * time.Second
-	defaultWriteTimeout         = 60 * time.Second
+	defaultMaxConnections          = 64
+	defaultMaxConnectionsPerCID    = 4
+	defaultReadTimeout             = 60 * time.Second
+	defaultWriteTimeout            = 60 * time.Second
+	defaultMetricsPerSecond        = 4
+	defaultUpdateRequestsPerSecond = 64
 )
 
 func (r *GpuMetricsReceiver) shutdown() {
@@ -256,9 +273,12 @@ func (r *GpuMetricsReceiver) serveFrames(conn *common.VsockConn, cid uint32) {
 				r.log.Error("unexpected update clientID", zap.Uint32("clientID", cid))
 				break
 			}
-			server := r.updateServer
-			if server == nil {
-				server = &exporterupdate.Server{}
+			server := &exporterupdate.Server{}
+			if r.updateServer != nil {
+				*server = *r.updateServer
+			}
+			if r.updateLimiter != nil {
+				server.AllowRequest = func() bool { return r.updateLimiter.allow(cid) }
 			}
 			if err := server.Serve(conn, data, r.readTimeout, r.writeTimeout); err != nil {
 				if errors.Is(err, os.ErrDeadlineExceeded) {
@@ -281,8 +301,8 @@ func (r *GpuMetricsReceiver) serveFrames(conn *common.VsockConn, cid uint32) {
 
 // processFrame decodes one received frame and dispatches it to the consumer.
 // Returns false when the connection loop should terminate (bad frame, rejected
-// peer, or a nil payload). Extracted from handleConnection so the decode→stamp→
-// dispatch path is unit-testable without a real AF_VSOCK socket.
+// peer, rate limit, or a nil payload). Extracted from handleConnection so the
+// decode→stamp→dispatch path is unit-testable without a real AF_VSOCK socket.
 func (r *GpuMetricsReceiver) processFrame(cid uint32, data []byte) bool {
 	if len(data) == 0 {
 		r.log.Error("received nothing")
@@ -291,6 +311,9 @@ func (r *GpuMetricsReceiver) processFrame(cid uint32, data []byte) bool {
 
 	if cid < 3 {
 		r.log.Error("unexpected clientID", zap.Uint32("clientID", cid))
+		return false
+	}
+	if r.metricsLimiter != nil && !r.metricsLimiter.allow(cid) {
 		return false
 	}
 

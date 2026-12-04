@@ -58,6 +58,52 @@ func TestServeFramesUpdateRequest(t *testing.T) {
 	}
 }
 
+func TestServeFramesRateLimitsUpdatesAcrossReconnects(t *testing.T) {
+	now := time.Unix(100, 0)
+	limiter := newCIDRateLimiter(1)
+	limiter.now = func() time.Time { return now }
+	r := &GpuMetricsReceiver{
+		log:           zap.NewNop(),
+		readTimeout:   2 * time.Second,
+		writeTimeout:  2 * time.Second,
+		updateServer:  &exporterupdate.Server{Package: receiverTestPackage(t)},
+		updateLimiter: limiter,
+	}
+
+	request := func(cid uint32) exporterupdate.Response {
+		sender, receiverConn := socketpairConns(t)
+		done := make(chan struct{})
+		go func() {
+			r.serveFrames(receiverConn, cid)
+			close(done)
+		}()
+		if err := exporterupdate.WriteRequest(sender, exporterupdate.Request{Command: exporterupdate.CommandGetVersion}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := exporterupdate.ReadResponse(sender)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = sender.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("update dispatch did not finish")
+		}
+		return resp
+	}
+
+	if resp := request(7); resp.Status != exporterupdate.StatusOK {
+		t.Fatalf("first update response status = %v, want OK", resp.Status)
+	}
+	if resp := request(7); resp.Status != exporterupdate.StatusUnavailable || !bytes.Contains(resp.Payload, []byte("rate limit")) {
+		t.Fatalf("rate-limited reconnect response: %+v %q", resp, resp.Payload)
+	}
+	if resp := request(8); resp.Status != exporterupdate.StatusOK {
+		t.Fatalf("another CID's update response status = %v, want OK", resp.Status)
+	}
+}
+
 func TestServeFramesRejectsLowCIDUpdate(t *testing.T) {
 	sender, receiverConn := socketpairConns(t)
 	r := &GpuMetricsReceiver{log: zap.NewNop(), updateServer: &exporterupdate.Server{Package: receiverTestPackage(t)}}

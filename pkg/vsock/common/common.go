@@ -36,6 +36,8 @@ type VsockConn struct {
 	rcvTimeoutSet bool
 	writeDeadline time.Time
 	sndTimeoutSet bool
+	readFn        func(int, []byte) (int, error)
+	writeFn       func(int, []byte) (int, error)
 }
 
 // NewVsockConn wraps an already-connected AF_VSOCK file descriptor.
@@ -43,101 +45,126 @@ func NewVsockConn(fd int) *VsockConn {
 	return &VsockConn{fd: fd}
 }
 
+func (c *VsockConn) readFD(b []byte) (int, error) {
+	if c.readFn != nil {
+		return c.readFn(c.fd, b)
+	}
+	return unix.Read(c.fd, b)
+}
+
+func (c *VsockConn) writeFD(b []byte) (int, error) {
+	if c.writeFn != nil {
+		return c.writeFn(c.fd, b)
+	}
+	return unix.Write(c.fd, b)
+}
+
 // Read implements io.Reader over the raw fd. A raw read(2) reports end-of-stream
 // as (0, nil); to honour the io.Reader contract (which forbids (0, nil) for a
 // non-empty buffer and would otherwise make io.ReadFull/binary.Read spin
 // forever) it is translated to io.EOF. When a read deadline is set, a timed-out
-// recv (EAGAIN/EWOULDBLOCK) is translated to os.ErrDeadlineExceeded.
+// recv (EAGAIN/EWOULDBLOCK) is translated to os.ErrDeadlineExceeded. EINTR is
+// retried with the remaining deadline recomputed for each attempt.
 func (c *VsockConn) Read(b []byte) (int, error) {
 	c.mu.Lock()
 	deadline := c.readDeadline
 	armed := c.rcvTimeoutSet
 	c.mu.Unlock()
 
-	switch {
-	case !deadline.IsZero():
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
+	for {
+		switch {
+		case !deadline.IsZero():
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			tv := unix.NsecToTimeval(remaining.Nanoseconds())
+			// SO_RCVTIMEO makes a blocking recv return EAGAIN after the interval;
+			// it is reapplied per attempt so the absolute deadline is honoured across
+			// the multiple reads binary.Read/io.ReadFull issue for one frame and EINTR retries.
+			if err := unix.SetsockoptTimeval(c.fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+				return 0, err
+			}
+			c.mu.Lock()
+			c.rcvTimeoutSet = true
+			c.mu.Unlock()
+
+		case armed:
+			// The deadline was cleared but SO_RCVTIMEO is still armed from an
+			// earlier Read. Disarm it (zero means "block indefinitely"), otherwise
+			// reads keep timing out and, with no deadline set, the EAGAIN escapes
+			// to the caller as a raw errno.
+			tv := unix.NsecToTimeval(0)
+			if err := unix.SetsockoptTimeval(c.fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+				return 0, err
+			}
+			c.mu.Lock()
+			c.rcvTimeoutSet = false
+			c.mu.Unlock()
+		}
+
+		n, err := c.readFD(b)
+		if err == unix.EINTR && n <= 0 {
+			continue
+		}
+		// A raw read(2) returns (0, nil) at end-of-stream, but the io.Reader
+		// contract forbids returning (0, nil) for a non-empty buffer: io.ReadFull
+		// and binary.Read (used for both the frame header and the payload) would
+		// spin forever on it when a peer closes mid-frame. Translate EOF explicitly.
+		if n == 0 && err == nil && len(b) > 0 {
+			return 0, io.EOF
+		}
+		// A recv that hit SO_RCVTIMEO reports EAGAIN/EWOULDBLOCK; surface it as a
+		// deadline so the caller (RecvData/handleConnection) can drop the conn.
+		if err != nil && (err == unix.EAGAIN || err == unix.EWOULDBLOCK) && !deadline.IsZero() && n <= 0 {
 			return 0, os.ErrDeadlineExceeded
 		}
-		tv := unix.NsecToTimeval(remaining.Nanoseconds())
-		// SO_RCVTIMEO makes a blocking recv return EAGAIN after the interval;
-		// it is reapplied per Read so the absolute deadline is honoured across
-		// the multiple reads binary.Read/io.ReadFull issue for one frame.
-		if err := unix.SetsockoptTimeval(c.fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
-			return 0, err
-		}
-		c.mu.Lock()
-		c.rcvTimeoutSet = true
-		c.mu.Unlock()
-
-	case armed:
-		// The deadline was cleared but SO_RCVTIMEO is still armed from an
-		// earlier Read. Disarm it (zero means "block indefinitely"), otherwise
-		// reads keep timing out and, with no deadline set, the EAGAIN escapes
-		// to the caller as a raw errno.
-		tv := unix.NsecToTimeval(0)
-		if err := unix.SetsockoptTimeval(c.fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
-			return 0, err
-		}
-		c.mu.Lock()
-		c.rcvTimeoutSet = false
-		c.mu.Unlock()
+		return n, err
 	}
-
-	n, err := unix.Read(c.fd, b)
-	// A raw read(2) returns (0, nil) at end-of-stream, but the io.Reader
-	// contract forbids returning (0, nil) for a non-empty buffer: io.ReadFull
-	// and binary.Read (used for both the frame header and the payload) would
-	// spin forever on it when a peer closes mid-frame. Translate EOF explicitly.
-	if n == 0 && err == nil && len(b) > 0 {
-		return 0, io.EOF
-	}
-	// A recv that hit SO_RCVTIMEO reports EAGAIN/EWOULDBLOCK; surface it as a
-	// deadline so the caller (RecvData/handleConnection) can drop the conn.
-	if err != nil && (err == unix.EAGAIN || err == unix.EWOULDBLOCK) && !deadline.IsZero() && n <= 0 {
-		return 0, os.ErrDeadlineExceeded
-	}
-	return n, err
 }
 
 // Write implements io.Writer over the raw fd. When a write deadline is set,
-// SO_SNDTIMEO is recomputed for every short write and EAGAIN/EWOULDBLOCK is
-// translated to os.ErrDeadlineExceeded.
+// SO_SNDTIMEO is recomputed for every attempt and EAGAIN/EWOULDBLOCK is
+// translated to os.ErrDeadlineExceeded. EINTR is retried as well.
 func (c *VsockConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
 	deadline := c.writeDeadline
 	armed := c.sndTimeoutSet
 	c.mu.Unlock()
 
-	switch {
-	case !deadline.IsZero():
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
+	for {
+		switch {
+		case !deadline.IsZero():
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			tv := unix.NsecToTimeval(remaining.Nanoseconds())
+			if err := unix.SetsockoptTimeval(c.fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &tv); err != nil {
+				return 0, err
+			}
+			c.mu.Lock()
+			c.sndTimeoutSet = true
+			c.mu.Unlock()
+		case armed:
+			tv := unix.NsecToTimeval(0)
+			if err := unix.SetsockoptTimeval(c.fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &tv); err != nil {
+				return 0, err
+			}
+			c.mu.Lock()
+			c.sndTimeoutSet = false
+			c.mu.Unlock()
+		}
+
+		n, err := c.writeFD(b)
+		if err == unix.EINTR && n <= 0 {
+			continue
+		}
+		if err != nil && (err == unix.EAGAIN || err == unix.EWOULDBLOCK) && !deadline.IsZero() && n <= 0 {
 			return 0, os.ErrDeadlineExceeded
 		}
-		tv := unix.NsecToTimeval(remaining.Nanoseconds())
-		if err := unix.SetsockoptTimeval(c.fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &tv); err != nil {
-			return 0, err
-		}
-		c.mu.Lock()
-		c.sndTimeoutSet = true
-		c.mu.Unlock()
-	case armed:
-		tv := unix.NsecToTimeval(0)
-		if err := unix.SetsockoptTimeval(c.fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &tv); err != nil {
-			return 0, err
-		}
-		c.mu.Lock()
-		c.sndTimeoutSet = false
-		c.mu.Unlock()
+		return n, err
 	}
-
-	n, err := unix.Write(c.fd, b)
-	if err != nil && (err == unix.EAGAIN || err == unix.EWOULDBLOCK) && !deadline.IsZero() && n <= 0 {
-		return 0, os.ErrDeadlineExceeded
-	}
-	return n, err
 }
 
 // Close shuts down and closes the underlying fd. It is safe to call multiple

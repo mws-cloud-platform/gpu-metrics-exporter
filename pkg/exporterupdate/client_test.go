@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,6 +380,29 @@ func TestServerConnectionWorkLimits(t *testing.T) {
 		}
 		if resp.Status != StatusBadRequest || !bytes.Contains(resp.Payload, []byte("range-byte limit")) || len(resp.Payload) > maxErrorSize {
 			t.Fatalf("byte limit response: %+v %q", resp, resp.Payload)
+		}
+	})
+	t.Run("rate limit", func(t *testing.T) {
+		var requests atomic.Int32
+		conn := startUpdateServer(t, &Server{
+			Package: pkg,
+			AllowRequest: func() bool {
+				return requests.Add(1) == 1
+			},
+		})
+		c := &Client{}
+		if _, err := c.roundTrip(t.Context(), conn, Request{Command: CommandGetVersion}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := ReadResponseAfterRequest(conn, Request{Command: CommandGetVersion})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.Status != StatusUnavailable || !bytes.Contains(resp.Payload, []byte("rate limit")) {
+			t.Fatalf("rate limit response: %+v %q", resp, resp.Payload)
+		}
+		if got := requests.Load(); got != 2 {
+			t.Fatalf("rate check called %d times, want 2", got)
 		}
 	})
 }

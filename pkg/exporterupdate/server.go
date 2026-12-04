@@ -10,12 +10,16 @@ import (
 )
 
 // Server serves update commands after the receiver has read and classified the
-// first frame. The receiver remains responsible for peer CID and connection
-// limits; closing the connection interrupts Serve during receiver shutdown.
+// first frame. The receiver remains responsible for peer CID, connection and
+// rate limits; closing the connection interrupts Serve during receiver shutdown.
 // Each connection also has request and range-byte budgets, so a guest cannot
 // keep a slot forever by issuing an unbounded sequence of valid reads.
 type Server struct {
 	Package *Package
+
+	// AllowRequest is an optional per-request rate check. A false result ends
+	// the connection after a terminal response, before package data is read.
+	AllowRequest func() bool
 
 	// Zero values use defaults sized for one maximum-size package using client
 	// chunks. Tests lower them to exercise the limits without large transfers.
@@ -59,6 +63,13 @@ func (s *Server) Serve(conn *common.VsockConn, first []byte, readTimeout, writeT
 			return waitForPeerClose(conn, readTimeout)
 		}
 		requests++
+		if s.AllowRequest != nil && !s.AllowRequest() {
+			resp := rateLimitResponse(req)
+			if err := writeResponse(conn, resp, writeTimeout); err != nil {
+				return err
+			}
+			return waitForPeerClose(conn, readTimeout)
+		}
 
 		resp := s.respond(req)
 		limitReached := false
@@ -117,6 +128,16 @@ func waitForPeerClose(conn *common.VsockConn, timeout time.Duration) error {
 
 func workLimitResponse(req Request, message string) Response {
 	return Response{Command: req.Command, Status: StatusBadRequest, Offset: req.Offset, Payload: []byte(message)}
+}
+
+func rateLimitResponse(req Request) Response {
+	// Existing guests already treat StatusUnavailable as a temporary failure.
+	return Response{
+		Command: req.Command,
+		Status:  StatusUnavailable,
+		Offset:  req.Offset,
+		Payload: []byte("update request rate limit exceeded; retry later"),
+	}
 }
 
 func (s *Server) respond(req Request) Response {

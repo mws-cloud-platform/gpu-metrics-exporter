@@ -61,17 +61,26 @@ left at zero:
 | `MaxConnectionsPerCID` | 4 | Simultaneous connections from one VM |
 | `ReadTimeout` | 60 s | Per-frame read deadline |
 | `WriteTimeout` | 60 s | Per-response write deadline for package downloads |
+| `MetricsPerSecond` | 4 | Accepted metrics frames per second per CID, across reconnects |
+| `UpdateRequestsPerSecond` | 64 | Metadata and package-range requests per second per CID, across reconnects |
 
 Connections over a limit are closed immediately. The read deadline stops a guest
 from sending a partial frame and going silent; the write deadline does the same
 when a guest stops reading an update response. Neither can pin a goroutine and
 an fd until the process exits.
 
+The two rate limits use separate token buckets per CID, each with a one-second
+burst. Reconnecting does not reset them. Metrics over the limit close the
+connection before gzip/JSON decoding. An update request over the limit receives
+`StatusUnavailable` with "retry later", which existing guests treat as a
+temporary failure, and the update session ends. A negative config value disables
+the corresponding limit explicitly.
+
 Each update connection is additionally limited to 2048 requests and 64 MiB of
 range data, enough for a maximum-size package using normal 60-KiB chunks.
 Repeated ranges consume the same budget. Terminal errors are written before the
-server waits, with a bounded read deadline, for the client to close. These are
-per-connection work bounds, not a bandwidth quota across reconnects.
+server waits, with a bounded read deadline, for the client to close. The per-CID
+rate limits bound this work across reconnects as well.
 
 The same listener also serves exporter updates. To enable that path, set both
 environment variables on the receiver:
@@ -671,6 +680,11 @@ symbols after `dlopen`, so a `-static` build crashes on its first NVML call.
 Other targets: `make docker-test` (test suite in the build container), `make lint`
 (golangci-lint, pinned to the same image CI uses), and `make cover` (coverage
 across all packages, including the Linux-only tests).
+
+For a full package-level test over real AF_VSOCK, `make e2e` starts an Ubuntu
+22.04 guest in QEMU, updates a running exporter, and exercises both receiver
+rate limits. See [tests/e2e/README.md](tests/e2e/README.md) for requirements,
+configuration, and debugging.
 
 The build image installs packages from Ubuntu's own archives. Where those are
 slow or blocked, substitute a mirror:

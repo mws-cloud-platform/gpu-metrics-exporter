@@ -218,3 +218,40 @@ func TestProcessFrameConsumerError(t *testing.T) {
 		t.Fatalf("consumer invoked %d time(s); expected 1 (error is non-fatal)", consumer.count())
 	}
 }
+
+func TestProcessFrameRateLimitsPerCID(t *testing.T) {
+	now := time.Unix(100, 0)
+	limiter := newCIDRateLimiter(1)
+	limiter.now = func() time.Time { return now }
+	consumer := &recordingConsumer{}
+	r := &GpuMetricsReceiver{
+		log:             zap.NewNop(),
+		metricsConsumer: consumer,
+		metricsLimiter:  limiter,
+	}
+
+	data, err := gpumetrics.NewGpuMetrics().ToBytes()
+	if err != nil {
+		t.Fatalf("ToBytes: %v", err)
+	}
+	if !r.processFrame(7, data) {
+		t.Fatal("first metrics frame was rejected")
+	}
+	if r.processFrame(7, data) {
+		t.Fatal("metrics frame above the rate limit was accepted")
+	}
+	if !r.processFrame(8, data) {
+		t.Fatal("one CID consumed another CID's metrics allowance")
+	}
+	if consumer.count() != 2 {
+		t.Fatalf("consumer invoked %d times, want 2", consumer.count())
+	}
+
+	now = now.Add(time.Second)
+	if !r.processFrame(7, data) {
+		t.Fatal("metrics allowance did not refill")
+	}
+	if consumer.count() != 3 {
+		t.Fatalf("consumer invoked %d times after refill, want 3", consumer.count())
+	}
+}
