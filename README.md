@@ -697,7 +697,7 @@ docker build --platform linux/amd64 -f docker/Dockerfile \
 The Go toolchain tarball is checksum-verified during the build; `GO_SHA256` in
 `docker/Dockerfile` must be updated whenever `GO_VERSION` is.
 
-CI (`.github/workflows/build.yml`) runs the test suite (`make docker-test`, in a linux/amd64 container), then builds the binaries on every commit / pull request (uploaded as a workflow artifact, not published), and runs the tests + builds + publishes the `.deb` packages to a GitHub Release on a tag push, using the tag name as the version.
+CI (`.github/workflows/build.yml`) runs the test suite (`make docker-test`, in a linux/amd64 container), then builds the binaries on every commit / pull request (uploaded as a workflow artifact, not published), and runs the tests + builds + publishes the `.deb` packages to a GitHub Release on a tag push, using the tag name as the version. On tag pushes and manual workflow dispatch it also runs the full AF_VSOCK test (`make e2e`) in a separate job without release secrets.
 
 Only a release signs the exporter: branch and pull-request builds stay
 unsigned. The release job runs in the GitHub environment `release`, and the

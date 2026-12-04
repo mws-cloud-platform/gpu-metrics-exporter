@@ -63,6 +63,20 @@ By default versions are `<today>-101` and `<today>-102`; `VERSION_DATE` override
 the date portion. The version strings must be valid, ordered release versions
 (`YYYY.MM.DD-N`) and their output files must not already exist in `dist/`.
 
+## GitHub Actions
+
+The `e2e` job in `.github/workflows/build.yml` runs this test on every tag and
+by manual workflow dispatch. It uses an `ubuntu-22.04` VM runner with
+`RUNNER_PLATFORM=linux/amd64`, loads `vhost_vsock` before starting the
+containers, and has no release environment or signing secrets.
+
+To run it against a branch, open **Actions → build → Run workflow** and select
+that branch, or run:
+
+```bash
+gh workflow run build.yml --ref <branch>
+```
+
 ## Debugging
 
 `KEEP_E2E=1 tests/e2e/run.sh` keeps the containers, VM work directory, built
