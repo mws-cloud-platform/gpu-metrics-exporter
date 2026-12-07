@@ -3,6 +3,7 @@
 
 bin/
 dist/
+.vm-e2e.*
 
 # pci-attest keys (scripts/gen-attest-keys.sh, make sign SIGN_KEY=...): never
 # commit the operator key; operator-pub.der goes to the hosts, not the repo
