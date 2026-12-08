@@ -1,0 +1,25 @@
+README.md
+  s_46a66eddb85c9a::t_b5aa3e01564c09 109-117
+pkg/gpumetricsreceiver/receiver.go
+  s_46a66eddb85c9a::t_b22fa8e5e3ea5b 285,289
+  s_46a66eddb85c9a::t_4ea134fe807553 400-424,426-434,436-444,448,456-457,462-491,496,508-511
+  s_46a66eddb85c9a::t_27ce31a0e91d12 71-81
+pkg/gpumetricsreceiver/update_test.go
+  s_46a66eddb85c9a::t_5d1ea7d35e78f5 193-329
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e2c4b277c00ef2cf908e54617923c912be6a30c6",
+  "prompts": {},
+  "sessions": {
+    "s_46a66eddb85c9a": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_daf00f2beffeV9oA5TNuAM2zgi",
+        "model": "heavy"
+      },
+      "human_author": "Andrey Smetanin <irqlevel@gmail.com>"
+    }
+  }
+}
