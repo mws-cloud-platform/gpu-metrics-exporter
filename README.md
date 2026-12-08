@@ -106,6 +106,15 @@ or an environment change do not reload it. If both variables are empty, metrics
 work normally and update requests receive an explicit "unavailable" error.
 Setting only one is a startup configuration error.
 
+`SetUpdatePackage(debPath, version)` swaps the served package at runtime
+without restarting the receiver or closing the listener — the host agent wires
+it to its update-enable flag, so toggling the flag needs no pod restart. Both
+arguments empty disables updates again; setting only one, or a package that
+cannot be opened, is an error and leaves the previous package serving. The
+swap reaches update connections that classify their first frame after it: a
+download already in flight finishes on the package it started with, and the
+replaced package stays open for that and is closed when the receiver stops.
+
 ### Attested channel (pci-attest)
 The exporter also hands every payload to the QEMU `pci-attest` device (PCI id
 `1234:11e9`), when the guest has one. The device measures the calling process

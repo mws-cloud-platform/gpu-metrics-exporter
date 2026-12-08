@@ -68,9 +68,17 @@ type GpuMetricsReceiver struct {
 	maxConnectionsPerCID int
 	readTimeout          time.Duration
 	writeTimeout         time.Duration
-	updateServer         *exporterupdate.Server
-	metricsLimiter       *cidRateLimiter
-	updateLimiter        *cidRateLimiter
+	// updateMu guards updateServer and updatePackages. serveFrames snapshots
+	// updateServer per update connection, so a SetUpdatePackage swap reaches
+	// only connections that have not classified their first frame yet.
+	updateMu     sync.Mutex
+	updateServer *exporterupdate.Server
+	// updatePackages holds every open .deb: the config one plus ones opened by
+	// SetUpdatePackage. Replaced packages stay open until the receiver stops
+	// serving, because an in-flight download keeps reading its snapshot.
+	updatePackages []*exporterupdate.Package
+	metricsLimiter *cidRateLimiter
+	updateLimiter  *cidRateLimiter
 }
 
 // NewGpuMetricsReceiver constructs a receiver from config. Zero-valued
@@ -274,9 +282,11 @@ func (r *GpuMetricsReceiver) serveFrames(conn *common.VsockConn, cid uint32) {
 				break
 			}
 			server := &exporterupdate.Server{}
+			r.updateMu.Lock()
 			if r.updateServer != nil {
 				*server = *r.updateServer
 			}
+			r.updateMu.Unlock()
 			if r.updateLimiter != nil {
 				server.AllowRequest = func() bool { return r.updateLimiter.allow(cid) }
 			}
@@ -387,6 +397,87 @@ func (r *GpuMetricsReceiver) acceptLoop(ctx context.Context, l *server.VsockList
 	}
 }
 
+// SetUpdatePackage swaps the .deb served to update clients without restarting
+// the receiver or closing the listener. Both arguments set opens debPath and
+// announces version; both empty disables updates, and update clients receive
+// the explicit "not configured" response again. Setting only one argument is
+// an error, and so is a package that cannot be opened; on any error the
+// previous configuration keeps serving.
+//
+// The swap reaches update connections that classify their first frame after
+// it: each connection snapshots the server once, so a download already in
+// flight finishes on the package it started with. The replaced package stays
+// open for exactly that reason and is closed when the receiver stops serving.
+func (r *GpuMetricsReceiver) SetUpdatePackage(debPath, version string) error {
+	switch {
+	case debPath == "" && version == "":
+		r.updateMu.Lock()
+		r.updateServer = &exporterupdate.Server{}
+		r.updateMu.Unlock()
+		r.log.Info("exporter update package disabled")
+		return nil
+	case debPath == "" || version == "":
+		return fmt.Errorf("exporter update requires both package path and version")
+	}
+	pkg, err := exporterupdate.OpenPackage(debPath, version)
+	if err != nil {
+		return err
+	}
+	r.updateMu.Lock()
+	r.updateServer = &exporterupdate.Server{Package: pkg}
+	r.updatePackages = append(r.updatePackages, pkg)
+	r.updateMu.Unlock()
+	meta := pkg.Metadata()
+	r.log.Info("serving exporter update package",
+		zap.String("version", meta.Version), zap.Int64("size", meta.Size))
+	return nil
+}
+
+// applyConfigUpdatePackage resets the served package to the config baseline:
+// the configured .deb, or none. It retires whatever SetUpdatePackage installed
+// earlier, so a re-run receiver starts from its config. Between Runs there are
+// no connections (Run's defer waits for them), so the retired packages can be
+// closed right away.
+func (r *GpuMetricsReceiver) applyConfigUpdatePackage() error {
+	r.updateMu.Lock()
+	defer r.updateMu.Unlock()
+	r.closeUpdatePackagesLocked()
+	switch {
+	case r.config.ExporterDebPath == "" && r.config.ExporterVersion == "":
+		// Metrics-only receiver; update requests receive StatusUnavailable.
+		r.updateServer = &exporterupdate.Server{}
+	case r.config.ExporterDebPath == "" || r.config.ExporterVersion == "":
+		return fmt.Errorf("exporter update requires both package path and version")
+	default:
+		pkg, err := exporterupdate.OpenPackage(r.config.ExporterDebPath, r.config.ExporterVersion)
+		if err != nil {
+			return err
+		}
+		r.updatePackages = append(r.updatePackages, pkg)
+		r.updateServer = &exporterupdate.Server{Package: pkg}
+		meta := pkg.Metadata()
+		r.log.Info("serving exporter update package",
+			zap.String("version", meta.Version), zap.Int64("size", meta.Size))
+	}
+	return nil
+}
+
+// closeUpdatePackages closes every open .deb. Callers must stop serving
+// connections first: an in-flight update download reads its snapshot package
+// to the end.
+func (r *GpuMetricsReceiver) closeUpdatePackages() {
+	r.updateMu.Lock()
+	defer r.updateMu.Unlock()
+	r.closeUpdatePackagesLocked()
+}
+
+func (r *GpuMetricsReceiver) closeUpdatePackagesLocked() {
+	for _, pkg := range r.updatePackages {
+		_ = pkg.Close()
+	}
+	r.updatePackages = nil
+}
+
 // Run starts the receiver: opens a vsock listener and runs the accept loop
 // until ctx is cancelled or the receiver is stopped. It blocks until all
 // in-flight connections have been served and the listener is closed.
@@ -395,30 +486,14 @@ func (r *GpuMetricsReceiver) Run(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
-	var updatePackage *exporterupdate.Package
-	switch {
-	case r.config.ExporterDebPath == "" && r.config.ExporterVersion == "":
-		// Metrics-only receiver; update requests receive StatusUnavailable.
-	case r.config.ExporterDebPath == "" || r.config.ExporterVersion == "":
-		return fmt.Errorf("exporter update requires both package path and version")
-	default:
-		pkg, err := exporterupdate.OpenPackage(r.config.ExporterDebPath, r.config.ExporterVersion)
-		if err != nil {
-			return err
-		}
-		updatePackage = pkg
-		meta := pkg.Metadata()
-		r.log.Info("serving exporter update package",
-			zap.String("version", meta.Version), zap.Int64("size", meta.Size))
-		// Registered before the shutdown defer below, so it runs after all
-		// connection goroutines have stopped using the open snapshot.
-		defer func() { _ = pkg.Close() }()
+	if err := r.applyConfigUpdatePackage(); err != nil {
+		return err
 	}
-	r.updateServer = &exporterupdate.Server{Package: updatePackage}
 
 	l, err := server.NewVsockListener(r.log, r.config.ListenPort)
 	if err != nil {
 		r.log.Error("NewVsockListener", zap.Error(err))
+		r.closeUpdatePackages()
 		return err
 	}
 
@@ -430,6 +505,10 @@ func (r *GpuMetricsReceiver) Run(ctx context.Context) error {
 		stopContextShutdown()
 		r.shutdown()
 		r.waitStopped()
+		// After waitStopped no connection reads a package, so every open .deb
+		// — the config one and ones left over by SetUpdatePackage swaps — can
+		// be closed.
+		r.closeUpdatePackages()
 	}()
 
 	r.acceptLoop(ctx, l)
