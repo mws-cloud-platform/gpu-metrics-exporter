@@ -68,15 +68,24 @@ type GpuMetricsReceiver struct {
 	maxConnectionsPerCID int
 	readTimeout          time.Duration
 	writeTimeout         time.Duration
-	// updateMu guards updateServer and updatePackages. serveFrames snapshots
-	// updateServer per update connection, so a SetUpdatePackage swap reaches
-	// only connections that have not classified their first frame yet.
-	updateMu     sync.Mutex
-	updateServer *exporterupdate.Server
-	// updatePackages holds every open .deb: the config one plus ones opened by
-	// SetUpdatePackage. Replaced packages stay open until the receiver stops
-	// serving, because an in-flight download keeps reading its snapshot.
-	updatePackages []*exporterupdate.Package
+	// updateMu guards the update-package state below. serveFrames snapshots
+	// the current package per update connection, so a SetUpdatePackage swap
+	// reaches only connections that have not classified their first frame yet.
+	updateMu sync.Mutex
+	// updateCurrent is the package new update connections serve; nil when
+	// update serving is disabled.
+	updateCurrent *updatePackageEntry
+	// updatePackages holds every open .deb: the current one plus replaced ones
+	// still pinned by an in-flight download.
+	updatePackages []*updatePackageEntry
+	// updateServing is true while Run serves connections; updateRanOnce
+	// records that it has served at least once. Together they let
+	// SetUpdatePackage refuse a swap on a receiver that has served and
+	// stopped: the swap could not take effect (Run resets the served package
+	// to the config baseline on start) and its freshly opened package would
+	// stay open with nothing left to close it.
+	updateServing  bool
+	updateRanOnce  bool
 	metricsLimiter *cidRateLimiter
 	updateLimiter  *cidRateLimiter
 }
@@ -281,16 +290,13 @@ func (r *GpuMetricsReceiver) serveFrames(conn *common.VsockConn, cid uint32) {
 				r.log.Error("unexpected update clientID", zap.Uint32("clientID", cid))
 				break
 			}
-			server := &exporterupdate.Server{}
-			r.updateMu.Lock()
-			if r.updateServer != nil {
-				*server = *r.updateServer
-			}
-			r.updateMu.Unlock()
+			server, entry := r.snapshotUpdateServer()
 			if r.updateLimiter != nil {
 				server.AllowRequest = func() bool { return r.updateLimiter.allow(cid) }
 			}
-			if err := server.Serve(conn, data, r.readTimeout, r.writeTimeout); err != nil {
+			err := server.Serve(conn, data, r.readTimeout, r.writeTimeout)
+			r.releaseUpdatePackage(entry)
+			if err != nil {
 				if errors.Is(err, os.ErrDeadlineExceeded) {
 					r.log.Warn("update connection timeout", zap.Uint32("clientID", cid), zap.Error(err))
 				} else {
@@ -397,6 +403,15 @@ func (r *GpuMetricsReceiver) acceptLoop(ctx context.Context, l *server.VsockList
 	}
 }
 
+// updatePackageEntry is one open .deb plus the bookkeeping to close it as
+// soon as it is both retired (replaced, disabled, or the receiver stopped
+// serving) and no longer referenced by an in-flight update connection.
+type updatePackageEntry struct {
+	pkg     *exporterupdate.Package
+	refs    int  // update connections currently serving a snapshot of this package
+	retired bool // close once refs reaches zero
+}
+
 // SetUpdatePackage swaps the .deb served to update clients without restarting
 // the receiver or closing the listener. Both arguments set opens debPath and
 // announces version; both empty disables updates, and update clients receive
@@ -405,15 +420,25 @@ func (r *GpuMetricsReceiver) acceptLoop(ctx context.Context, l *server.VsockList
 // previous configuration keeps serving.
 //
 // The swap reaches update connections that classify their first frame after
-// it: each connection snapshots the server once, so a download already in
-// flight finishes on the package it started with. The replaced package stays
-// open for exactly that reason and is closed when the receiver stops serving.
+// it: each connection snapshots the package once, so a download already in
+// flight finishes on the package it started with. The replaced package is
+// retired at once and closed as soon as its last in-flight connection ends,
+// so toggling updates on and off cannot pile up open packages.
+//
+// Once the receiver has served and stopped, SetUpdatePackage refuses until
+// the next Run: the swap could not take effect — every Run resets the served
+// package to the config baseline — and its freshly opened package would stay
+// open with nothing left to close it. Before the first Run it is legal, and
+// discarded when Run applies the config baseline.
 func (r *GpuMetricsReceiver) SetUpdatePackage(debPath, version string) error {
 	switch {
 	case debPath == "" && version == "":
 		r.updateMu.Lock()
-		r.updateServer = &exporterupdate.Server{}
-		r.updateMu.Unlock()
+		defer r.updateMu.Unlock()
+		if err := r.checkUpdateSwappableLocked(); err != nil {
+			return err
+		}
+		r.retireUpdatePackagesLocked()
 		r.log.Info("exporter update package disabled")
 		return nil
 	case debPath == "" || version == "":
@@ -424,13 +449,83 @@ func (r *GpuMetricsReceiver) SetUpdatePackage(debPath, version string) error {
 		return err
 	}
 	r.updateMu.Lock()
-	r.updateServer = &exporterupdate.Server{Package: pkg}
-	r.updatePackages = append(r.updatePackages, pkg)
-	r.updateMu.Unlock()
+	defer r.updateMu.Unlock()
+	// The receiver may have stopped serving while the package was being
+	// opened (hashing a maximum-size .deb takes a while), so re-check under
+	// the lock and close the package here rather than leaking it.
+	if err := r.checkUpdateSwappableLocked(); err != nil {
+		_ = pkg.Close()
+		return err
+	}
+	r.retireUpdatePackagesLocked()
+	entry := &updatePackageEntry{pkg: pkg}
+	r.updatePackages = append(r.updatePackages, entry)
+	r.updateCurrent = entry
 	meta := pkg.Metadata()
 	r.log.Info("serving exporter update package",
 		zap.String("version", meta.Version), zap.Int64("size", meta.Size))
 	return nil
+}
+
+// checkUpdateSwappableLocked refuses a swap on a receiver that has served and
+// stopped. While Run serves, a swap takes effect at once; before the first
+// Run it is legal but discarded when Run applies the config baseline. After a
+// Run it could never take effect, and the freshly opened package would stay
+// open with nothing left to close it — including a swap that lands while
+// Run's cleanup is already closing packages.
+func (r *GpuMetricsReceiver) checkUpdateSwappableLocked() error {
+	if r.updateRanOnce && !r.updateServing {
+		return fmt.Errorf("receiver is not serving; swap the update package while it runs")
+	}
+	return nil
+}
+
+// snapshotUpdateServer returns the update server a new update connection
+// serves for its whole lifetime, pinning the current package (if any) until
+// the connection releases it, so a swap or disable mid-download cannot pull
+// the file out from under it.
+func (r *GpuMetricsReceiver) snapshotUpdateServer() (*exporterupdate.Server, *updatePackageEntry) {
+	server := &exporterupdate.Server{}
+	r.updateMu.Lock()
+	defer r.updateMu.Unlock()
+	if r.updateCurrent != nil {
+		server.Package = r.updateCurrent.pkg
+		r.updateCurrent.refs++
+		return server, r.updateCurrent
+	}
+	return server, nil
+}
+
+// releaseUpdatePackage drops a connection's reference to its snapshot
+// package, closing the package if it was retired and this was the last
+// connection serving it.
+func (r *GpuMetricsReceiver) releaseUpdatePackage(entry *updatePackageEntry) {
+	if entry == nil {
+		return
+	}
+	r.updateMu.Lock()
+	defer r.updateMu.Unlock()
+	entry.refs--
+	if entry.retired && entry.refs == 0 {
+		r.closeUpdatePackageLocked(entry)
+	}
+}
+
+// retireUpdatePackagesLocked marks every open package retired and closes the
+// ones no connection is serving. Called on swap and disable: the replaced
+// package stays open only while an in-flight download still reads it.
+func (r *GpuMetricsReceiver) retireUpdatePackagesLocked() {
+	kept := r.updatePackages[:0]
+	for _, entry := range r.updatePackages {
+		entry.retired = true
+		if entry.refs == 0 {
+			_ = entry.pkg.Close()
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	r.updatePackages = kept
+	r.updateCurrent = nil
 }
 
 // applyConfigUpdatePackage resets the served package to the config baseline:
@@ -445,7 +540,9 @@ func (r *GpuMetricsReceiver) applyConfigUpdatePackage() error {
 	switch {
 	case r.config.ExporterDebPath == "" && r.config.ExporterVersion == "":
 		// Metrics-only receiver; update requests receive StatusUnavailable.
-		r.updateServer = &exporterupdate.Server{}
+		// updateCurrent is already nil, including on the error paths below:
+		// serving the just-closed previous package would answer metadata from
+		// memory and fail only on reads.
 	case r.config.ExporterDebPath == "" || r.config.ExporterVersion == "":
 		return fmt.Errorf("exporter update requires both package path and version")
 	default:
@@ -453,8 +550,9 @@ func (r *GpuMetricsReceiver) applyConfigUpdatePackage() error {
 		if err != nil {
 			return err
 		}
-		r.updatePackages = append(r.updatePackages, pkg)
-		r.updateServer = &exporterupdate.Server{Package: pkg}
+		entry := &updatePackageEntry{pkg: pkg}
+		r.updatePackages = append(r.updatePackages, entry)
+		r.updateCurrent = entry
 		meta := pkg.Metadata()
 		r.log.Info("serving exporter update package",
 			zap.String("version", meta.Version), zap.Int64("size", meta.Size))
@@ -462,9 +560,9 @@ func (r *GpuMetricsReceiver) applyConfigUpdatePackage() error {
 	return nil
 }
 
-// closeUpdatePackages closes every open .deb. Callers must stop serving
-// connections first: an in-flight update download reads its snapshot package
-// to the end.
+// closeUpdatePackages closes every open .deb and disables update serving.
+// Callers must stop serving connections first: an in-flight update download
+// reads its snapshot package to the end.
 func (r *GpuMetricsReceiver) closeUpdatePackages() {
 	r.updateMu.Lock()
 	defer r.updateMu.Unlock()
@@ -472,10 +570,41 @@ func (r *GpuMetricsReceiver) closeUpdatePackages() {
 }
 
 func (r *GpuMetricsReceiver) closeUpdatePackagesLocked() {
-	for _, pkg := range r.updatePackages {
-		_ = pkg.Close()
+	for _, entry := range r.updatePackages {
+		_ = entry.pkg.Close()
 	}
 	r.updatePackages = nil
+	r.updateCurrent = nil
+}
+
+func (r *GpuMetricsReceiver) closeUpdatePackageLocked(entry *updatePackageEntry) {
+	_ = entry.pkg.Close()
+	for i, e := range r.updatePackages {
+		if e == entry {
+			r.updatePackages = append(r.updatePackages[:i], r.updatePackages[i+1:]...)
+			return
+		}
+	}
+}
+
+// startServingUpdates marks the receiver as serving update connections. Run
+// calls it once the listener is up, before accepting connections.
+func (r *GpuMetricsReceiver) startServingUpdates() {
+	r.updateMu.Lock()
+	defer r.updateMu.Unlock()
+	r.updateRanOnce = true
+	r.updateServing = true
+}
+
+// stopServingUpdates marks the receiver as no longer serving and closes every
+// open update package. Run's defer calls it after all connection goroutines
+// have stopped, so no in-flight download is reading a package; after it,
+// SetUpdatePackage is refused until the next Run.
+func (r *GpuMetricsReceiver) stopServingUpdates() {
+	r.updateMu.Lock()
+	defer r.updateMu.Unlock()
+	r.updateServing = false
+	r.closeUpdatePackagesLocked()
 }
 
 // Run starts the receiver: opens a vsock listener and runs the accept loop
@@ -499,6 +628,7 @@ func (r *GpuMetricsReceiver) Run(ctx context.Context) error {
 
 	r.stopping.Store(0)
 	r.setListener(l)
+	r.startServingUpdates()
 
 	stopContextShutdown := r.shutdownOnContextDone(ctx)
 	defer func() {
@@ -507,8 +637,9 @@ func (r *GpuMetricsReceiver) Run(ctx context.Context) error {
 		r.waitStopped()
 		// After waitStopped no connection reads a package, so every open .deb
 		// — the config one and ones left over by SetUpdatePackage swaps — can
-		// be closed.
-		r.closeUpdatePackages()
+		// be closed, and a later SetUpdatePackage is refused until the next
+		// Run resets the served package to the config baseline.
+		r.stopServingUpdates()
 	}()
 
 	r.acceptLoop(ctx, l)

@@ -113,7 +113,12 @@ arguments empty disables updates again; setting only one, or a package that
 cannot be opened, is an error and leaves the previous package serving. The
 swap reaches update connections that classify their first frame after it: a
 download already in flight finishes on the package it started with, and the
-replaced package stays open for that and is closed when the receiver stops.
+replaced package is closed once its last in-flight connection ends, so
+toggling the flag back and forth cannot pile up open packages. Once the
+receiver has served and stopped, `SetUpdatePackage` refuses until the next
+`Run`: the swap could not take effect (every `Run` resets the served package
+to the config baseline) and its package would stay open with nothing to close
+it.
 
 ### Attested channel (pci-attest)
 The exporter also hands every payload to the QEMU `pci-attest` device (PCI id
