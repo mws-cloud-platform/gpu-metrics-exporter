@@ -1,0 +1,36 @@
+pkg/gpumetricsreceiver/receiver.go
+  s_8d3740d7131ad9::t_be7a2a799f379d 406-414,423-432,437-441,452-463,470-530,543-545,553-555,563-565,573-574,577-607
+  s_8d3740d7131ad9::t_9ad872df69174e 71-88
+  s_8d3740d7131ad9::t_140449155dd832 293,297-299
+  s_8d3740d7131ad9::t_b5bb345ef35a6a 631,640-642
+CLAUDE.md
+  s_8d3740d7131ad9::t_0e93ee2c339b35 175
+pkg/gpumetricsreceiver/update_test.go
+  s_8d3740d7131ad9::t_aae64d7d5ffa69 6
+  s_8d3740d7131ad9::t_d84c70d50c35ea 34-37
+  s_8d3740d7131ad9::t_971c68cecdf8ba 110
+  s_8d3740d7131ad9::t_d618c9757063f2 155
+  s_8d3740d7131ad9::t_7041abc7370acf 206-214
+  s_8d3740d7131ad9::t_4a342aa6e7ea61 294
+  s_8d3740d7131ad9::t_64a2866782a2d4 351,358,399,408,439,454,474,504
+  s_8d3740d7131ad9::t_d9e7b7acc1a2d4 340-350,352-357,359-398,400-407,409-438,440-453,455-473,475-503,505-510
+  s_8d3740d7131ad9::t_c6d7c5ea1fcebd 70
+README.md
+  s_8d3740d7131ad9::t_3e74809203c0bc 116-121
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "19ad38cbadc036599b2bade0ffe492a5e2a9ae3a",
+  "prompts": {},
+  "sessions": {
+    "s_8d3740d7131ad9": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_daa1fdd1fffeeujSrgsyN4TlSA",
+        "model": "heavy"
+      },
+      "human_author": "Andrey Smetanin <irqlevel@gmail.com>"
+    }
+  }
+}
