@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mws.cloud/gpu-metrics-exporter/internal/testutil"
 	"go.mws.cloud/gpu-metrics-exporter/pkg/exporterupdate"
 	"go.mws.cloud/gpu-metrics-exporter/pkg/gpumetrics"
 	"go.uber.org/zap"
@@ -17,10 +18,11 @@ import (
 func receiverTestPackage(t *testing.T) *exporterupdate.Package {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "exporter.deb")
-	if err := os.WriteFile(path, bytes.Repeat([]byte("deb"), 100), 0o600); err != nil {
+	data := testutil.Deb(t, "gpu-metrics-exporter", "2026.11.24-1", "amd64", bytes.Repeat([]byte("deb"), 100))
+	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	pkg, err := exporterupdate.OpenPackage(path, "2026.11.24-1")
+	pkg, err := exporterupdate.OpenPackage(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,24 +182,19 @@ func TestServeFramesKeepsMetricsPath(t *testing.T) {
 	}
 }
 
-func TestRunRejectsIncompleteUpdateConfigBeforeListen(t *testing.T) {
-	for _, config := range []GpuMetricsReceiverConfig{
-		{ExporterDebPath: "/tmp/exporter.deb"},
-		{ExporterVersion: "2026.11.24-1"},
-	} {
-		r := &GpuMetricsReceiver{log: zap.NewNop(), config: config}
-		if err := r.Run(context.Background()); err == nil {
-			t.Fatalf("Run accepted incomplete config %+v", config)
-		}
+func TestRunRejectsInvalidUpdatePackageBeforeListen(t *testing.T) {
+	config := GpuMetricsReceiverConfig{ExporterDebPath: "/no/such/exporter.deb"}
+	r := &GpuMetricsReceiver{log: zap.NewNop(), config: config}
+	if err := r.Run(context.Background()); err == nil {
+		t.Fatalf("Run accepted invalid config %+v", config)
 	}
 }
 
-// updateTestDeb writes a distinct regular file so a swap test can tell the
-// packages apart by announced version alone.
-func updateTestDeb(t *testing.T, name string) string {
+func updateTestDeb(t *testing.T, name, version string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
-	if err := os.WriteFile(path, bytes.Repeat([]byte(name), 100), 0o600); err != nil {
+	data := testutil.Deb(t, "gpu-metrics-exporter", version, "amd64", bytes.Repeat([]byte(name), 100))
+	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -244,21 +241,21 @@ func TestSetUpdatePackageSwapsServedPackage(t *testing.T) {
 	if resp := updateRequest(t, r, 7); resp.Status != exporterupdate.StatusUnavailable {
 		t.Fatalf("before SetUpdatePackage: status %v, want unavailable", resp.Status)
 	}
-	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb"), "2026.12.08-1"); err != nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb", "2026.12.08-1")); err != nil {
 		t.Fatal(err)
 	}
 	resp := updateRequest(t, r, 7)
 	if resp.Status != exporterupdate.StatusOK || !bytes.Contains(resp.Payload, []byte("2026.12.08-1")) {
 		t.Fatalf("after first SetUpdatePackage: status=%v payload=%q", resp.Status, resp.Payload)
 	}
-	if err := r.SetUpdatePackage(updateTestDeb(t, "two.deb"), "2026.12.09-1"); err != nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "two.deb", "2026.12.09-1")); err != nil {
 		t.Fatal(err)
 	}
 	resp = updateRequest(t, r, 7)
 	if resp.Status != exporterupdate.StatusOK || !bytes.Contains(resp.Payload, []byte("2026.12.09-1")) {
 		t.Fatalf("after swap: status=%v payload=%q", resp.Status, resp.Payload)
 	}
-	if err := r.SetUpdatePackage("", ""); err != nil {
+	if err := r.SetUpdatePackage(""); err != nil {
 		t.Fatal(err)
 	}
 	if resp := updateRequest(t, r, 7); resp.Status != exporterupdate.StatusUnavailable {
@@ -268,22 +265,22 @@ func TestSetUpdatePackageSwapsServedPackage(t *testing.T) {
 
 func TestSetUpdatePackageKeepsServingOnError(t *testing.T) {
 	r := &GpuMetricsReceiver{log: zap.NewNop(), readTimeout: 2 * time.Second, writeTimeout: 2 * time.Second}
-	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb"), "2026.12.08-1"); err != nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb", "2026.12.08-1")); err != nil {
 		t.Fatal(err)
 	}
 
-	for _, args := range [][2]string{
-		{"/no/such/exporter.deb", "2026.12.09-1"},
-		{"", "2026.12.09-1"},
-		{updateTestDeb(t, "two.deb"), ""},
-	} {
-		if err := r.SetUpdatePackage(args[0], args[1]); err == nil {
-			t.Fatalf("SetUpdatePackage(%q, %q) accepted a broken configuration", args[0], args[1])
+	invalid := filepath.Join(t.TempDir(), "invalid.deb")
+	if err := os.WriteFile(invalid, []byte("not a deb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/no/such/exporter.deb", invalid} {
+		if err := r.SetUpdatePackage(path); err == nil {
+			t.Fatalf("SetUpdatePackage(%q) accepted a broken package", path)
 		}
 		resp := updateRequest(t, r, 7)
 		if resp.Status != exporterupdate.StatusOK || !bytes.Contains(resp.Payload, []byte("2026.12.08-1")) {
-			t.Fatalf("after broken SetUpdatePackage(%q, %q): status=%v payload=%q",
-				args[0], args[1], resp.Status, resp.Payload)
+			t.Fatalf("after broken SetUpdatePackage(%q): status=%v payload=%q",
+				path, resp.Status, resp.Payload)
 		}
 	}
 }
@@ -294,7 +291,7 @@ func TestSetUpdatePackageKeepsServingOnError(t *testing.T) {
 // updateCurrent concurrently with SetUpdatePackage writing it.
 func TestUpdateConnectionKeepsSnapshotAcrossSwap(t *testing.T) {
 	r := &GpuMetricsReceiver{log: zap.NewNop(), readTimeout: 2 * time.Second, writeTimeout: 2 * time.Second}
-	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb"), "2026.12.08-1"); err != nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb", "2026.12.08-1")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -319,7 +316,7 @@ func TestUpdateConnectionKeepsSnapshotAcrossSwap(t *testing.T) {
 	}
 	getVersion("2026.12.08-1")
 
-	if err := r.SetUpdatePackage(updateTestDeb(t, "two.deb"), "2026.12.09-1"); err != nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "two.deb", "2026.12.09-1")); err != nil {
 		t.Fatal(err)
 	}
 	// Same connection: still the snapshot it started with.
@@ -345,14 +342,14 @@ func TestUpdateConnectionKeepsSnapshotAcrossSwap(t *testing.T) {
 func TestSetUpdatePackageRetiresReplacedPackages(t *testing.T) {
 	r := &GpuMetricsReceiver{log: zap.NewNop(), readTimeout: 2 * time.Second, writeTimeout: 2 * time.Second}
 	for i, name := range []string{"one.deb", "two.deb", "three.deb"} {
-		if err := r.SetUpdatePackage(updateTestDeb(t, name), fmt.Sprintf("2026.12.%02d-1", i+8)); err != nil {
+		if err := r.SetUpdatePackage(updateTestDeb(t, name, fmt.Sprintf("2026.12.%02d-1", i+8))); err != nil {
 			t.Fatal(err)
 		}
 		if got := openUpdatePackages(r); got != 1 {
 			t.Fatalf("after serving %s: %d open update packages, want 1", name, got)
 		}
 	}
-	if err := r.SetUpdatePackage("", ""); err != nil {
+	if err := r.SetUpdatePackage(""); err != nil {
 		t.Fatal(err)
 	}
 	if got := openUpdatePackages(r); got != 0 {
@@ -365,7 +362,7 @@ func TestSetUpdatePackageRetiresReplacedPackages(t *testing.T) {
 // nobody, if the receiver is not re-run) to clean up.
 func TestDisableKeepsInFlightPackageUntilConnectionEnds(t *testing.T) {
 	r := &GpuMetricsReceiver{log: zap.NewNop(), readTimeout: 2 * time.Second, writeTimeout: 2 * time.Second}
-	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb"), "2026.12.08-1"); err != nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb", "2026.12.08-1")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -390,7 +387,7 @@ func TestDisableKeepsInFlightPackageUntilConnectionEnds(t *testing.T) {
 	}
 	getVersion("2026.12.08-1")
 
-	if err := r.SetUpdatePackage("", ""); err != nil {
+	if err := r.SetUpdatePackage(""); err != nil {
 		t.Fatal(err)
 	}
 	// Same connection: still the snapshot it started with, so the package
@@ -422,11 +419,10 @@ func TestApplyConfigUpdatePackageResetsSwapToConfigBaseline(t *testing.T) {
 		readTimeout:  2 * time.Second,
 		writeTimeout: 2 * time.Second,
 		config: GpuMetricsReceiverConfig{
-			ExporterDebPath: updateTestDeb(t, "config.deb"),
-			ExporterVersion: "2026.12.10-1",
+			ExporterDebPath: updateTestDeb(t, "config.deb", "2026.12.10-1"),
 		},
 	}
-	if err := r.SetUpdatePackage(updateTestDeb(t, "swapped.deb"), "2026.12.08-1"); err != nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "swapped.deb", "2026.12.08-1")); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.applyConfigUpdatePackage(); err != nil {
@@ -442,7 +438,7 @@ func TestApplyConfigUpdatePackageResetsSwapToConfigBaseline(t *testing.T) {
 
 	// An empty config baseline disables updates and retires the swap.
 	r.config = GpuMetricsReceiverConfig{}
-	if err := r.SetUpdatePackage(updateTestDeb(t, "swapped-again.deb"), "2026.12.09-1"); err != nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "swapped-again.deb", "2026.12.09-1")); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.applyConfigUpdatePackage(); err != nil {
@@ -461,12 +457,12 @@ func TestApplyConfigUpdatePackageResetsSwapToConfigBaseline(t *testing.T) {
 // only on reads. After the error, updates are unavailable.
 func TestApplyConfigUpdatePackageErrorDisablesUpdates(t *testing.T) {
 	r := &GpuMetricsReceiver{log: zap.NewNop(), readTimeout: 2 * time.Second, writeTimeout: 2 * time.Second}
-	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb"), "2026.12.08-1"); err != nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb", "2026.12.08-1")); err != nil {
 		t.Fatal(err)
 	}
-	r.config = GpuMetricsReceiverConfig{ExporterDebPath: updateTestDeb(t, "config.deb")}
+	r.config = GpuMetricsReceiverConfig{ExporterDebPath: "/no/such/exporter.deb"}
 	if err := r.applyConfigUpdatePackage(); err == nil {
-		t.Fatal("applyConfigUpdatePackage accepted an incomplete config")
+		t.Fatal("applyConfigUpdatePackage accepted a missing package")
 	}
 	if resp := updateRequest(t, r, 7); resp.Status != exporterupdate.StatusUnavailable {
 		t.Fatalf("after broken config: status=%v payload=%q, want unavailable", resp.Status, resp.Payload)
@@ -484,21 +480,21 @@ func TestSetUpdatePackageRefusedAfterReceiverStopped(t *testing.T) {
 	r := &GpuMetricsReceiver{log: zap.NewNop(), readTimeout: 2 * time.Second, writeTimeout: 2 * time.Second}
 	// Before the first Run a swap is legal (and discarded when Run applies
 	// the config baseline).
-	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb"), "2026.12.08-1"); err != nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "one.deb", "2026.12.08-1")); err != nil {
 		t.Fatal(err)
 	}
 
 	// What Run does around serving connections.
 	r.startServingUpdates()
-	if err := r.SetUpdatePackage(updateTestDeb(t, "two.deb"), "2026.12.09-1"); err != nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "two.deb", "2026.12.09-1")); err != nil {
 		t.Fatal(err)
 	}
 	r.stopServingUpdates()
 
-	if err := r.SetUpdatePackage(updateTestDeb(t, "three.deb"), "2026.12.10-1"); err == nil {
+	if err := r.SetUpdatePackage(updateTestDeb(t, "three.deb", "2026.12.10-1")); err == nil {
 		t.Fatal("swap after the receiver stopped was accepted")
 	}
-	if err := r.SetUpdatePackage("", ""); err == nil {
+	if err := r.SetUpdatePackage(""); err == nil {
 		t.Fatal("disable after the receiver stopped was accepted")
 	}
 	if got := openUpdatePackages(r); got != 0 {

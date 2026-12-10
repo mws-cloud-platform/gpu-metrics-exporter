@@ -16,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"go.mws.cloud/gpu-metrics-exporter/internal/testutil"
 	"go.mws.cloud/gpu-metrics-exporter/pkg/exporterupdate"
 	"go.mws.cloud/gpu-metrics-exporter/pkg/vsock/common"
 	"golang.org/x/sys/unix"
+	"pault.ag/go/debian/deb"
 )
 
 const (
@@ -120,8 +122,12 @@ func (m *machine) output(name string, args ...string) (string, error) {
 		}
 		return m.pkgStatus + "\t" + m.pkgVersion, nil
 	case name == "dpkg-deb" && len(args) > 1 && args[0] == "--field":
-		data, err := os.ReadFile(args[1]) // the test packages are bare control files
-		return strings.TrimSpace(string(data)), err
+		data, err := os.ReadFile(args[1])
+		if err != nil || !bytes.HasPrefix(data, []byte("!<arch>\n")) {
+			return strings.TrimSpace(string(data)), err
+		}
+		return fmt.Sprintf("Package: %s\nVersion: %s\nArchitecture: %s",
+			controlField(data, "Package"), controlField(data, "Version"), controlField(data, "Architecture")), nil
 	case name == "systemctl" && len(args) == 3 && args[0] == "show" && strings.HasPrefix(args[1], "--property="):
 		if m.showErr != nil {
 			return "", m.showErr
@@ -225,6 +231,22 @@ func (m *machine) attached(name string, args ...string) error {
 }
 
 func controlField(data []byte, key string) string {
+	if bytes.HasPrefix(data, []byte("!<arch>\n")) {
+		archive, err := deb.Load(bytes.NewReader(data), "test.deb")
+		if err != nil {
+			return ""
+		}
+		defer func() { _ = archive.Close() }()
+		switch key {
+		case "Package":
+			return archive.Control.Package
+		case "Version":
+			return archive.Control.Version.String()
+		case "Architecture":
+			return archive.Control.Architecture.String()
+		}
+		return ""
+	}
 	for _, line := range strings.Split(string(data), "\n") {
 		if k, v, ok := strings.Cut(line, ": "); ok && k == key {
 			return v
@@ -996,12 +1018,12 @@ func TestAutoUpdateStatusWithoutDBus(t *testing.T) {
 func TestUpdateOverRealUpdateProtocol(t *testing.T) {
 	m := newMachine(t, oldTag, true, true)
 	u, out := newTestUpdater(t, m, newFakeHost(newTag))
-	pkgBytes := pkgFile(packageName, newTag, "amd64")
+	pkgBytes := testutil.Deb(t, packageName, newTag, "amd64", []byte("exporter"))
 	path := filepath.Join(t.TempDir(), "exporter.deb")
 	if err := os.WriteFile(path, pkgBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	pkg, err := exporterupdate.OpenPackage(path, newTag)
+	pkg, err := exporterupdate.OpenPackage(path)
 	if err != nil {
 		t.Fatal(err)
 	}

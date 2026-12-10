@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+
+	"pault.ag/go/debian/deb"
 )
 
 // Package is an open snapshot of the exporter .deb served to guests. Replacing
@@ -15,12 +17,9 @@ type Package struct {
 	metadata Metadata
 }
 
-func OpenPackage(path, version string) (*Package, error) {
-	if path == "" || version == "" {
-		return nil, fmt.Errorf("both exporter package path and version are required")
-	}
-	if len(version) > MaxVersionSize {
-		return nil, fmt.Errorf("exporter package version is %d bytes, maximum %d", len(version), MaxVersionSize)
+func OpenPackage(path string) (*Package, error) {
+	if path == "" {
+		return nil, fmt.Errorf("exporter package path is required")
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -37,9 +36,23 @@ func OpenPackage(path, version string) (*Package, error) {
 	if !fi.Mode().IsRegular() {
 		return closeOnError(fmt.Errorf("exporter package %s is not a regular file", path))
 	}
+	if fi.Size() <= 0 || fi.Size() > MaxPackageSize {
+		return closeOnError(fmt.Errorf("invalid package size %d", fi.Size()))
+	}
+	archive, err := deb.Load(f, path)
+	if err != nil {
+		return closeOnError(fmt.Errorf("read exporter package: %w", err))
+	}
+	version := archive.Control.Version.String()
+	if err := archive.Close(); err != nil {
+		return closeOnError(fmt.Errorf("close exporter package control archive: %w", err))
+	}
 	meta := Metadata{Version: version, Size: fi.Size()}
 	if err := validateMetadata(meta); err != nil {
 		return closeOnError(err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return closeOnError(fmt.Errorf("rewind exporter package: %w", err))
 	}
 	h := sha256.New()
 	n, err := io.Copy(h, f)

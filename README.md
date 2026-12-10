@@ -82,35 +82,33 @@ Repeated ranges consume the same budget. Terminal errors are written before the
 server waits, with a bounded read deadline, for the client to close. The per-CID
 rate limits bound this work across reconnects as well.
 
-The same listener also serves exporter updates. To enable that path, set both
-environment variables on the receiver:
+The same listener also serves exporter updates. To enable that path, set the
+package path on the receiver:
 
 ```text
 GPU_METRICS_RECEIVER_EXPORTER_DEB=/packages/gpu-metrics-exporter_2026.11.24-1_amd64.deb
-GPU_METRICS_RECEIVER_EXPORTER_VERSION=2026.11.24-1
 ```
 
-The receiver runs no external commands and never invokes `dpkg-deb`, so this
-also works in a minimal pod with the package mounted read-only. The operator
-supplies the version through the second variable. At startup the receiver opens
-the regular file, checks that it is no larger than 64 MiB, and calculates its
-SHA-256. Guests get that version, size and digest, then verify the downloaded
-package's control file themselves. The updater recomputes size and SHA-256 at
-the install boundary independently of the transport client, so every package
-source is held to the same integrity contract. A mismatch between the environment version
-and the package is therefore rejected before installation.
+The receiver reads the version directly from the package's control file with
+`pault.ag/go/debian/deb`. It runs no external commands and never invokes
+`dpkg-deb`, so this also works in a minimal pod with the package mounted
+read-only. At startup the receiver opens the regular file, checks that it is no
+larger than 64 MiB, and calculates its SHA-256. Guests get that version, size
+and digest, then verify the downloaded package's control file themselves. The
+updater recomputes size and SHA-256 at the install boundary independently of
+the transport client, so every package source is held to the same integrity
+contract.
 
 The open file, metadata and digest form one snapshot. Replace the package path
 atomically and restart the receiver to publish another version; in-place edits
-or an environment change do not reload it. If both variables are empty, metrics
+or an environment change do not reload it. If the variable is empty, metrics
 work normally and update requests receive an explicit "unavailable" error.
-Setting only one is a startup configuration error.
 
-`SetUpdatePackage(debPath, version)` swaps the served package at runtime
+`SetUpdatePackage(debPath)` swaps the served package at runtime
 without restarting the receiver or closing the listener — the host agent wires
-it to its update-enable flag, so toggling the flag needs no pod restart. Both
-arguments empty disables updates again; setting only one, or a package that
-cannot be opened, is an error and leaves the previous package serving. The
+it to its update-enable flag, so toggling the flag needs no pod restart. An
+empty path disables updates again; a package that cannot be opened is an error
+and leaves the previous package serving. The
 swap reaches update connections that classify their first frame after it: a
 download already in flight finishes on the package it started with, and the
 replaced package is closed once its last in-flight connection ends, so
@@ -637,8 +635,8 @@ Each run's output is in `journalctl -u gpu-metrics-exporter-update`.
 Auto-update follows the package configured on each host, not GitHub's *latest*
 release. Publishing a GitHub Release still produces the signed artifacts but
 does not itself roll them out. To roll out a version, atomically place its
-`.deb` at the configured host path, set `GPU_METRICS_RECEIVER_EXPORTER_VERSION`
-to that release version, and restart the receiver. Each VM with auto-update on
+`.deb` at the configured host path and restart the receiver. The receiver reads
+the release version from the package itself. Each VM with auto-update on
 then picks it up within about 9 hours. The announced version must be a release
 version (`YYYY.MM.DD-N`), not a prerelease or development build.
 

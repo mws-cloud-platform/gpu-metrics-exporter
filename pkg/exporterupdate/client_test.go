@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mws.cloud/gpu-metrics-exporter/internal/testutil"
 	"go.mws.cloud/gpu-metrics-exporter/pkg/vsock/common"
 	"golang.org/x/sys/unix"
 )
@@ -26,18 +27,19 @@ func updateSocketpair(t *testing.T) (*common.VsockConn, *common.VsockConn) {
 	return common.NewVsockConn(fds[0]), common.NewVsockConn(fds[1])
 }
 
-func testPackage(t *testing.T, data []byte, version string) *Package {
+func testPackage(t *testing.T, data []byte, version string) (*Package, []byte) {
 	t.Helper()
+	data = testutil.Deb(t, "gpu-metrics-exporter", version, "amd64", data)
 	path := filepath.Join(t.TempDir(), "exporter.deb")
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	pkg, err := OpenPackage(path, version)
+	pkg, err := OpenPackage(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pkg.Close() })
-	return pkg
+	return pkg, data
 }
 
 func startUpdateServer(t *testing.T, server *Server) (clientConn *common.VsockConn) {
@@ -177,7 +179,7 @@ func TestClientDownloadsWholePackage(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i % 251)
 	}
-	pkg := testPackage(t, data, "2026.11.24-1")
+	pkg, data := testPackage(t, data, "2026.11.24-1")
 	c := testClient(t, &Server{Package: pkg})
 
 	meta, err := c.GetMetadata(context.Background())
@@ -198,7 +200,7 @@ func TestClientDownloadsWholePackage(t *testing.T) {
 
 func TestServerReadRangesAndEOF(t *testing.T) {
 	data := bytes.Repeat([]byte("abc"), (MaxChunkSize+300)/3+1)
-	pkg := testPackage(t, data, "2026.11.24-1")
+	pkg, data := testPackage(t, data, "2026.11.24-1")
 	conn := startUpdateServer(t, &Server{Package: pkg})
 	ctx := context.Background()
 	c := &Client{}
@@ -265,7 +267,7 @@ func TestServerUnavailable(t *testing.T) {
 
 func TestClientRejectsDigestMismatchAndEmptyChunk(t *testing.T) {
 	data := bytes.Repeat([]byte("x"), 100)
-	pkg := testPackage(t, data, "2026.11.24-1")
+	pkg, _ := testPackage(t, data, "2026.11.24-1")
 	meta := pkg.Metadata()
 	meta.SHA256[0]++
 	c := testClient(t, &Server{Package: pkg})
@@ -298,7 +300,7 @@ func TestClientRejectsDigestMismatchAndEmptyChunk(t *testing.T) {
 
 func TestClientConcurrentDownloads(t *testing.T) {
 	data := bytes.Repeat([]byte("parallel"), MaxChunkSize/8+17)
-	pkg := testPackage(t, data, "2026.11.24-1")
+	pkg, data := testPackage(t, data, "2026.11.24-1")
 	c := testClient(t, &Server{Package: pkg})
 	meta := pkg.Metadata()
 	var wg sync.WaitGroup
@@ -350,7 +352,7 @@ func TestGetMetadataHonoursContext(t *testing.T) {
 }
 
 func TestServerConnectionWorkLimits(t *testing.T) {
-	pkg := testPackage(t, bytes.Repeat([]byte("z"), 16), "2026.11.24-1")
+	pkg, _ := testPackage(t, bytes.Repeat([]byte("z"), 16), "2026.11.24-1")
 	t.Run("request count", func(t *testing.T) {
 		conn := startUpdateServer(t, &Server{Package: pkg, maxRequests: 2})
 		c := &Client{}

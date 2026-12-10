@@ -43,12 +43,9 @@ type GpuMetricsReceiverConfig struct {
 	WriteTimeout            time.Duration
 	MetricsPerSecond        int
 	UpdateRequestsPerSecond int
-	// ExporterDebPath and ExporterVersion enable host-side package updates.
-	// They must be set together; both empty serves metrics only. The version is
-	// supplied by the operator because the receiver never parses the .deb or
-	// executes dpkg-deb (it may run in a minimal pod).
+	// ExporterDebPath enables host-side package updates. Its version is read
+	// from the package control file. Empty serves metrics only.
 	ExporterDebPath string
-	ExporterVersion string
 }
 
 // GpuMetricsReceiver accepts exporter connections over vsock, decodes each
@@ -413,11 +410,10 @@ type updatePackageEntry struct {
 }
 
 // SetUpdatePackage swaps the .deb served to update clients without restarting
-// the receiver or closing the listener. Both arguments set opens debPath and
-// announces version; both empty disables updates, and update clients receive
-// the explicit "not configured" response again. Setting only one argument is
-// an error, and so is a package that cannot be opened; on any error the
-// previous configuration keeps serving.
+// the receiver or closing the listener. It announces the version from the
+// package control file. An empty debPath disables updates, and update clients
+// receive the explicit "not configured" response again. If the package cannot
+// be opened, the previous configuration keeps serving.
 //
 // The swap reaches update connections that classify their first frame after
 // it: each connection snapshots the package once, so a download already in
@@ -430,9 +426,8 @@ type updatePackageEntry struct {
 // package to the config baseline — and its freshly opened package would stay
 // open with nothing left to close it. Before the first Run it is legal, and
 // discarded when Run applies the config baseline.
-func (r *GpuMetricsReceiver) SetUpdatePackage(debPath, version string) error {
-	switch {
-	case debPath == "" && version == "":
+func (r *GpuMetricsReceiver) SetUpdatePackage(debPath string) error {
+	if debPath == "" {
 		r.updateMu.Lock()
 		defer r.updateMu.Unlock()
 		if err := r.checkUpdateSwappableLocked(); err != nil {
@@ -441,10 +436,8 @@ func (r *GpuMetricsReceiver) SetUpdatePackage(debPath, version string) error {
 		r.retireUpdatePackagesLocked()
 		r.log.Info("exporter update package disabled")
 		return nil
-	case debPath == "" || version == "":
-		return fmt.Errorf("exporter update requires both package path and version")
 	}
-	pkg, err := exporterupdate.OpenPackage(debPath, version)
+	pkg, err := exporterupdate.OpenPackage(debPath)
 	if err != nil {
 		return err
 	}
@@ -537,26 +530,23 @@ func (r *GpuMetricsReceiver) applyConfigUpdatePackage() error {
 	r.updateMu.Lock()
 	defer r.updateMu.Unlock()
 	r.closeUpdatePackagesLocked()
-	switch {
-	case r.config.ExporterDebPath == "" && r.config.ExporterVersion == "":
+	if r.config.ExporterDebPath == "" {
 		// Metrics-only receiver; update requests receive StatusUnavailable.
-		// updateCurrent is already nil, including on the error paths below:
+		// updateCurrent is already nil, including on the error path below:
 		// serving the just-closed previous package would answer metadata from
 		// memory and fail only on reads.
-	case r.config.ExporterDebPath == "" || r.config.ExporterVersion == "":
-		return fmt.Errorf("exporter update requires both package path and version")
-	default:
-		pkg, err := exporterupdate.OpenPackage(r.config.ExporterDebPath, r.config.ExporterVersion)
-		if err != nil {
-			return err
-		}
-		entry := &updatePackageEntry{pkg: pkg}
-		r.updatePackages = append(r.updatePackages, entry)
-		r.updateCurrent = entry
-		meta := pkg.Metadata()
-		r.log.Info("serving exporter update package",
-			zap.String("version", meta.Version), zap.Int64("size", meta.Size))
+		return nil
 	}
+	pkg, err := exporterupdate.OpenPackage(r.config.ExporterDebPath)
+	if err != nil {
+		return err
+	}
+	entry := &updatePackageEntry{pkg: pkg}
+	r.updatePackages = append(r.updatePackages, entry)
+	r.updateCurrent = entry
+	meta := pkg.Metadata()
+	r.log.Info("serving exporter update package",
+		zap.String("version", meta.Version), zap.Int64("size", meta.Size))
 	return nil
 }
 

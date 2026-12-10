@@ -200,7 +200,6 @@ cat >"$WORK_DIR/receiver-override.conf" <<EOF
 ExecStart=
 ExecStart=/usr/local/bin/gpu-metrics-receiver -listenPort 9999 -logLevel debug
 Environment=GPU_METRICS_RECEIVER_EXPORTER_DEB=/e2e/gpu-metrics-exporter_${NEW_VERSION}_amd64.deb
-Environment=GPU_METRICS_RECEIVER_EXPORTER_VERSION=${NEW_VERSION}
 EOF
 
 log "Rechecking amd64 emulation before starting containers"

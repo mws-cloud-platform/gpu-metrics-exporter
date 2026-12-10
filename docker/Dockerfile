@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
 FROM ubuntu:22.04 AS builder
 
-ARG GO_VERSION=1.25.8
+ARG GO_VERSION=1.27.4
 # sha256 of go${GO_VERSION}.linux-amd64.tar.gz from https://go.dev/dl/.
 # Keep in lockstep with GO_VERSION above; a mismatch fails the build loudly.
-ARG GO_SHA256=ceb5e041bbc3893846bd1614d76cb4681c91dadee579426cf21a63f2d7e03be6
+ARG GO_SHA256=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
 # Injected into binaries via -ldflags "-X main.version=…"; empty for dev builds.
 ARG VERSION=""
 
