@@ -1,0 +1,42 @@
+CLAUDE.md
+  h_d33db7ba7b3152 45,174-175,182
+Makefile
+  h_d33db7ba7b3152 12
+README.md
+  h_d33db7ba7b3152 85-86,92-100,104,107,109-111,638-639
+THIRD_PARTY_LICENSES.txt
+  h_d33db7ba7b3152 386-949
+cmd/gpu-metrics-receiver/main.go
+  h_d33db7ba7b3152 19,32,40,45
+docker/Dockerfile
+  h_d33db7ba7b3152 4,7
+go.mod
+  h_d33db7ba7b3152 3,9-10,13-22
+go.sum
+  h_d33db7ba7b3152 3-4,7-8,11-12,17-20,29-32,35-38
+internal/selfupdate/update_test.go
+  h_d33db7ba7b3152 19,23,125-130,234-249,1021,1026
+internal/testutil/deb.go
+  h_d33db7ba7b3152 1,4-8,12-34,36-67,69
+pkg/exporterupdate/client_test.go
+  h_d33db7ba7b3152 16,30,32,37,42,182,203,270,303,355
+pkg/exporterupdate/package.go
+  h_d33db7ba7b3152 8-9,20-22,39-49,54-56
+pkg/exporterupdate/package_test.go
+  h_d33db7ba7b3152 10-11,27-32,36-37,39-45,48,55,58-59,62,67-69,71-72,82-83
+pkg/gpumetricsreceiver/receiver.go
+  h_d33db7ba7b3152 46-47,413-416,429-430,440,533,535,538-542,544-549
+pkg/gpumetricsreceiver/update_test.go
+  h_d33db7ba7b3152 12,21-22,25,185-189,193,196-197,244,251,258,268,272-278,282-283,294,319,345,352,365,390,422,425,441,460,463,465,483,489,494,497
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "dcd0f3c182dca77a77366da06cfbe4df21f98140",
+  "prompts": {},
+  "humans": {
+    "h_d33db7ba7b3152": {
+      "author": "Andrey Smetanin <irqlevel@gmail.com>"
+    }
+  }
+}
