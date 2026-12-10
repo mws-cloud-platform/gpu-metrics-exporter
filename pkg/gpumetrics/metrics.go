@@ -264,14 +264,34 @@ type NvLinkState struct {
 	Error       string         `json:"error"`
 }
 
+// UpdateInfo is telemetry recorded by the separate updater process in
+// /var/lib and read by exporter. Counters survive restarts and package upgrades.
+type UpdateInfo struct {
+	VersionCheckAttempts uint64 `json:"version_check_attempts_total"`
+	VersionCheckErrors   uint64 `json:"version_check_errors_total"`
+	UpdateAttempts       uint64 `json:"update_attempts_total"`
+	UpdateErrors         uint64 `json:"update_errors_total"`
+	DownloadAttempts     uint64 `json:"download_attempts_total"`
+	DownloadErrors       uint64 `json:"download_errors_total"`
+	InstallAttempts      uint64 `json:"install_attempts_total"`
+	InstallErrors        uint64 `json:"install_errors_total"`
+	LastAttemptTime      int64  `json:"last_attempt_time"`
+	LastUpdateTime       int64  `json:"last_update_time"`
+	LastHostVersion      string `json:"last_host_version"`
+	LastUpdateVersion    string `json:"last_update_version"`
+	LastError            string `json:"last_error"`
+	ReadError            string `json:"read_error"`
+}
+
 // ExporterInfo carries exporter process metadata and per-tick health: a
 // monotonically increasing sequence number, a timestamp, the build version, the
-// process start time, and any NVML/read/send errors observed so far.
+// process start time and uptime, and any NVML/read/send errors observed so far.
 type ExporterInfo struct {
 	Seqno                        int64  `json:"seqno"`
 	Timestamp                    int64  `json:"timestamp"`
 	Version                      string `json:"version"`
 	StartTime                    int64  `json:"start_time"`
+	UptimeSeconds                int64  `json:"uptime_seconds"`
 	InitNVMLError                string `json:"init_nvml_error"`
 	GetDeviceCountError          string `json:"get_device_count_error"`
 	ReadInstanceIDError          string `json:"read_instance_id_error"`
@@ -369,6 +389,7 @@ type GpuMetrics struct {
 	WireVersion           int                   `json:"wire_version"`
 	Source                GpuMetricsSource      `json:"source"`
 	ExporterInfo          ExporterInfo          `json:"exporter_info"`
+	UpdateInfo            UpdateInfo            `json:"update_info"`
 	NvFabricManagerStatus NvFabricManagerStatus `json:"nv_fabric_manager_status"`
 	XIDErrors             XIDErrors             `json:"xid_errors"`
 	// NvidiaDriverVersion is the version of the loaded NVIDIA kernel module, as

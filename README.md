@@ -175,6 +175,7 @@ counter (`sbe_pages`, `correctable`, …), which every payload carries in full;
 | `source.instance_id` | Cloud-init instance ID (read from `/var/lib/cloud/data/instance-id`) |
 | `nvidia_driver_version` | Version of the loaded NVIDIA kernel module (e.g. `550.54.15`), read from `/proc/driver/nvidia/version`. It comes from the module rather than NVML, so it is there on a tick whose NVML init failed, and unlike `gpu_info[].driver_version` it is not something the library `nvml_library` measures reports about itself. Empty when it could not be read — `exporter_info.read_nvidia_driver_version_error` says why; empty with no error means an exporter that predates the field |
 | `gpu_device_count` | Number of NVIDIA GPUs detected |
+| `update_info` | Persistent self-update counters, versions and last error (see [Update telemetry](#update-telemetry-update_info)) |
 
 ### Wire format versioning
 
@@ -228,12 +229,40 @@ When changing the format:
 | `timestamp` | Collection time, Unix UTC seconds |
 | `version` | Exporter build version |
 | `start_time` | Exporter process start time, Unix UTC seconds |
+| `uptime_seconds` | Seconds since `start_time`; zero before the process run starts or if the clock is behind it |
 | `init_nvml_error` | Error from NVML initialization, empty on success. A driver/library version mismatch — driver packages upgraded with the reboot still pending, say — is reported here while everything else keeps shipping, and `nvidia_driver_version` and `nvml_library.path` carry the module's and the library's versions. The exporter restarts itself on one only when that would load another library: the module was reloaded under it after an upgrade |
 | `get_device_count_error` | Error from `DeviceGetCount`, empty on success |
 | `read_instance_id_error` | Error reading the instance ID, empty on success |
 | `read_nvidia_driver_version_error` | Error reading `/proc/driver/nvidia/version`, empty on success. The file exists only while the NVIDIA kernel module is loaded |
 | `send_metrics_error_count` | Running total of send failures since start |
 | `send_metrics_last_error` | Last send failure message; cleared on the next successful send, so non-empty means the channel is broken *now* |
+
+### Update telemetry (`update_info`)
+
+The updater runs as a separate process, so it accumulates one command's telemetry
+and atomically merges it into `/var/lib/gpu-metrics-exporter/update-metrics.json`
+under a lock. The exporter reads that snapshot on every tick. Counters survive
+exporter restarts, reboots and package upgrades. The package installer creates an
+empty file if none exists; removing or purging the package deletes it, while an
+upgrade preserves it. A telemetry write failure is printed by the updater but
+never fails the update itself.
+
+| Field | Description |
+| --- | --- |
+| `version_check_attempts_total` | Host metadata requests, including `update -check` |
+| `version_check_errors_total` | Failed host metadata requests or invalid returned version/size |
+| `update_attempts_total` | Non-check update command attempts, including runs that find nothing to install |
+| `update_errors_total` | Failed non-check update commands |
+| `download_attempts_total` | Package downloads started |
+| `download_errors_total` | Download, size, digest or downloaded-control-file failures |
+| `install_attempts_total` | `dpkg -i` attempts |
+| `install_errors_total` | Install or post-install service/version restoration failures |
+| `last_attempt_time` | Last update or version-check attempt, Unix UTC seconds |
+| `last_update_time` | Last successful package installation, Unix UTC seconds |
+| `last_host_version` | Last valid package version returned by the host |
+| `last_update_version` | Last successfully installed package version |
+| `last_error` | Last update/version-check error; cleared after a successful command |
+| `read_error` | Error reading the persistent snapshot in the exporter; empty on success |
 
 ### Fabric manager (`nv_fabric_manager_status`)
 

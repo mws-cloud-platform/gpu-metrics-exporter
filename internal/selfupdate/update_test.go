@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"go.mws.cloud/gpu-metrics-exporter/internal/testutil"
+	"go.mws.cloud/gpu-metrics-exporter/internal/updatemetrics"
 	"go.mws.cloud/gpu-metrics-exporter/pkg/exporterupdate"
+	"go.mws.cloud/gpu-metrics-exporter/pkg/gpumetrics"
 	"go.mws.cloud/gpu-metrics-exporter/pkg/vsock/common"
 	"golang.org/x/sys/unix"
 	"pault.ag/go/debian/deb"
@@ -348,6 +350,7 @@ func newTestUpdater(t *testing.T, m *machine, source *fakeHost) (*Updater, *byte
 		serviceAccountDir: filepath.Join(t.TempDir(), "absent"),
 		tempDir:           t.TempDir(),
 		lockPath:          filepath.Join(t.TempDir(), "update.lock"),
+		sendMetrics:       func(gpumetrics.UpdateInfo) error { return nil },
 	}, out
 }
 
@@ -1068,5 +1071,124 @@ func TestUpdateOverRealUpdateProtocol(t *testing.T) {
 	}
 	if m.pkgVersion != newTag || !m.runsNewBinary() {
 		t.Fatalf("installed %s, running new binary %v", m.pkgVersion, m.runsNewBinary())
+	}
+}
+
+func metricsSink(metrics *gpumetrics.UpdateInfo) func(gpumetrics.UpdateInfo) error {
+	return func(delta gpumetrics.UpdateInfo) error {
+		updatemetrics.Merge(metrics, delta)
+		return nil
+	}
+}
+
+func TestUpdateMetricsSuccessAndAccumulation(t *testing.T) {
+	state := gpumetrics.UpdateInfo{}
+	m := newMachine(t, oldTag, true, true)
+	u, out := newTestUpdater(t, m, newFakeHost(newTag))
+	u.sendMetrics = metricsSink(&state)
+	if err := u.Update(context.Background()); err != nil {
+		t.Fatalf("Update: %v\n%s", err, out)
+	}
+	got := state
+	if got.VersionCheckAttempts != 1 || got.UpdateAttempts != 1 || got.DownloadAttempts != 1 || got.InstallAttempts != 1 {
+		t.Fatalf("attempt counters = %+v", got)
+	}
+	if got.VersionCheckErrors != 0 || got.UpdateErrors != 0 || got.DownloadErrors != 0 || got.InstallErrors != 0 {
+		t.Fatalf("error counters = %+v", got)
+	}
+	if got.LastHostVersion != newTag || got.LastUpdateVersion != newTag || got.LastError != "" {
+		t.Fatalf("versions/error = %+v", got)
+	}
+	if got.LastAttemptTime == 0 || got.LastUpdateTime == 0 {
+		t.Fatalf("timestamps = %+v", got)
+	}
+
+	m = newMachine(t, newTag, true, true)
+	u, _ = newTestUpdater(t, m, newFakeHost(newTag))
+	u.sendMetrics = metricsSink(&state)
+	if err := u.Update(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got = state
+	if got.VersionCheckAttempts != 2 || got.UpdateAttempts != 2 || got.DownloadAttempts != 1 || got.InstallAttempts != 1 {
+		t.Fatalf("counters did not accumulate: %+v", got)
+	}
+	if got.LastUpdateVersion != newTag {
+		t.Fatalf("last update version = %q", got.LastUpdateVersion)
+	}
+}
+
+func TestUpdateMetricsFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fail  func(*machine, *fakeHost)
+		check func(*testing.T, string, string)
+	}{
+		{
+			name: "version check",
+			fail: func(_ *machine, f *fakeHost) { f.metadataErr = errors.New("host unavailable") },
+			check: func(t *testing.T, got, want string) {
+				if got != "1/1/0/0/0/0" || want != "host unavailable" {
+					t.Fatalf("counters/error = %s, %q", got, want)
+				}
+			},
+		},
+		{
+			name: "download",
+			fail: func(_ *machine, f *fakeHost) { f.downloadErr = errors.New("transfer failed") },
+			check: func(t *testing.T, got, want string) {
+				if got != "0/1/1/1/0/0" || want != "transfer failed" {
+					t.Fatalf("counters/error = %s, %q", got, want)
+				}
+			},
+		},
+		{
+			name: "install",
+			fail: func(m *machine, _ *fakeHost) { m.dpkgErr = errors.New("dpkg failed") },
+			check: func(t *testing.T, got, want string) {
+				if got != "0/1/1/0/1/1" || !strings.Contains(want, "dpkg failed") {
+					t.Fatalf("counters/error = %s, %q", got, want)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMachine(t, oldTag, true, true)
+			host := newFakeHost(newTag)
+			tc.fail(m, host)
+			u, _ := newTestUpdater(t, m, host)
+			state := gpumetrics.UpdateInfo{}
+			u.sendMetrics = metricsSink(&state)
+			if err := u.Update(context.Background()); err == nil {
+				t.Fatal("Update succeeded")
+			} else {
+				got := state
+				counters := fmt.Sprintf("%d/%d/%d/%d/%d/%d",
+					got.VersionCheckErrors, got.UpdateErrors, got.DownloadAttempts,
+					got.DownloadErrors, got.InstallAttempts, got.InstallErrors)
+				tc.check(t, counters, err.Error())
+				if got.UpdateAttempts != 1 || got.VersionCheckAttempts != 1 || got.LastError != err.Error() {
+					t.Fatalf("metrics = %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateMetricsCheckOnly(t *testing.T) {
+	m := newMachine(t, oldTag, true, true)
+	u, _ := newTestUpdater(t, m, newFakeHost(newTag))
+	state := gpumetrics.UpdateInfo{}
+	u.sendMetrics = metricsSink(&state)
+	u.CheckOnly = true
+	if err := u.Update(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := state
+	if got.VersionCheckAttempts != 1 || got.UpdateAttempts != 0 || got.DownloadAttempts != 0 || got.InstallAttempts != 0 {
+		t.Fatalf("attempt counters = %+v", got)
+	}
+	if got.LastHostVersion != newTag || got.LastUpdateVersion != "" {
+		t.Fatalf("versions = %+v", got)
 	}
 }

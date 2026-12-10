@@ -2,6 +2,7 @@ package gpumetricsexporter
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"go.mws.cloud/gpu-metrics-exporter/internal/updatemetrics"
+	"go.mws.cloud/gpu-metrics-exporter/pkg/gpumetrics"
 	"go.uber.org/zap"
 )
 
@@ -340,5 +343,48 @@ func TestParseEventReasons(t *testing.T) {
 				t.Fatalf("parseEventReasons(%d) = %q, want %q", tc.events, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestQueryMetricsReportsUptimeAndUpdateInfo(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "update-metrics.json")
+	store := updatemetrics.New(path)
+	if err := store.Add(gpumetrics.UpdateInfo{
+		VersionCheckAttempts: 7,
+		UpdateAttempts:       5,
+		LastHostVersion:      "2026.12.10-2",
+		LastUpdateVersion:    "2026.12.10-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e := NewGpuMetricsExporter(GpuMetricsExporterConfig{
+		Log:               zap.NewNop(),
+		TickPeriod:        time.Hour,
+		InstanceIDPath:    filepath.Join(dir, "instance-id"),
+		UpdateMetricsPath: path,
+	})
+	e.initNVMLFn = func() error { return errors.New("no NVML here") }
+	e.startTime = time.Now().UTC().Add(-125 * time.Second).Unix()
+	m, err := e.queryMetrics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ExporterInfo.UptimeSeconds < 120 || m.ExporterInfo.UptimeSeconds > 130 {
+		t.Fatalf("uptime = %d, want about 125", m.ExporterInfo.UptimeSeconds)
+	}
+	if m.UpdateInfo.VersionCheckAttempts != 7 || m.UpdateInfo.UpdateAttempts != 5 ||
+		m.UpdateInfo.LastHostVersion != "2026.12.10-2" || m.UpdateInfo.LastUpdateVersion != "2026.12.10-1" {
+		t.Fatalf("update_info = %+v", m.UpdateInfo)
+	}
+	if err := os.WriteFile(path, []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err = e.queryMetrics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.UpdateInfo.ReadError == "" {
+		t.Fatal("update state read error is not reported")
 	}
 }

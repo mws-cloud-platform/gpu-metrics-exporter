@@ -1,6 +1,11 @@
 #!/bin/sh
 set -e
 systemctl daemon-reload
-if [ "$1" = purge ]; then
+case "$1" in
+remove)
+	rm -f /var/lib/gpu-metrics-exporter/update-metrics.json /var/lib/gpu-metrics-exporter/update-metrics.json.lock
+	;;
+purge)
 	rm -rf /var/lib/gpu-metrics-exporter
-fi
+	;;
+esac

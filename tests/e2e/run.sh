@@ -234,7 +234,7 @@ ssh_guest 'cloud-init status --wait; test "$(uname -m)" = x86_64; systemctl is-s
 
 log "Installing exporter $OLD_VERSION in the guest"
 scp_guest "/e2e/gpu-metrics-exporter_${OLD_VERSION}_amd64.deb" /e2e/vsock-load
-ssh_guest "set -eu; sudo dpkg -i /tmp/gpu-metrics-exporter_${OLD_VERSION}_amd64.deb; sudo systemctl disable --now gpu-metrics-exporter-update.timer; sudo systemctl is-active gpu-metrics-exporter; sudo systemctl is-enabled gpu-metrics-exporter; /usr/local/bin/gpu-metrics-exporter -version"
+ssh_guest "set -eu; sudo dpkg -i /tmp/gpu-metrics-exporter_${OLD_VERSION}_amd64.deb; test -f /var/lib/gpu-metrics-exporter/update-metrics.json; test ! -s /var/lib/gpu-metrics-exporter/update-metrics.json; sudo systemctl disable --now gpu-metrics-exporter-update.timer; sudo systemctl is-active gpu-metrics-exporter; sudo systemctl is-enabled gpu-metrics-exporter; /usr/local/bin/gpu-metrics-exporter -version"
 check=$(ssh_guest 'sudo gpu-metrics-exporter update -check')
 printf '%s\n' "$check"
 case "$check" in
@@ -267,6 +267,35 @@ for _ in $(seq 1 60); do
     sleep 2
 done
 [[ "$metrics_found" == 1 ]] || fail "receiver did not accept metrics from the updated exporter"
+docker exec -e NEW_VERSION="$NEW_VERSION" "$HOST_CONTAINER" python3 -c '
+import json, os, subprocess
+entries = subprocess.check_output(["journalctl", "-u", "gpu-metrics-receiver", "-o", "cat"], text=True).splitlines()
+for line in entries:
+    try:
+        entry = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if entry.get("component") != "gpu-metrics-consumer":
+        continue
+    metrics = entry.get("metrics", {})
+    info = metrics.get("exporter_info", {})
+    update = metrics.get("update_info", {})
+    if metrics.get("source", {}).get("instance_id") != "gpu-metrics-e2e-guest-001" or info.get("version") != os.environ["NEW_VERSION"]:
+        continue
+    assert info["uptime_seconds"] > 0, info
+    assert update["version_check_attempts_total"] == 3, update
+    assert update["update_attempts_total"] == 1, update
+    assert update["download_attempts_total"] == 1, update
+    assert update["install_attempts_total"] == 1, update
+    assert update["update_errors_total"] == 0, update
+    assert update["download_errors_total"] == 0, update
+    assert update["install_errors_total"] == 0, update
+    assert update["last_host_version"] == os.environ["NEW_VERSION"], update
+    assert update["last_update_version"] == os.environ["NEW_VERSION"], update
+    break
+else:
+    raise SystemExit("no payload with update telemetry and uptime from the updated exporter")
+'
 ssh_guest 'sudo systemctl stop gpu-metrics-exporter'
 
 log "Flooding metrics from CID $GUEST_CID"
@@ -301,4 +330,7 @@ case "$check" in
 esac
 ssh_guest 'sudo systemctl start gpu-metrics-exporter; sudo systemctl is-active gpu-metrics-exporter; sudo systemctl is-enabled gpu-metrics-exporter'
 
-log "E2E passed: metrics, update, both rate limits and refill recovery"
+log "Checking update state removal with the package"
+ssh_guest 'set -eu; test -s /var/lib/gpu-metrics-exporter/update-metrics.json; sudo dpkg -r gpu-metrics-exporter; test ! -e /var/lib/gpu-metrics-exporter/update-metrics.json'
+
+log "E2E passed: metrics, update, rate limits, refill recovery and update state lifecycle"

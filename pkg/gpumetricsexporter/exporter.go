@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"go.mws.cloud/gpu-metrics-exporter/internal/updatemetrics"
 	"go.mws.cloud/gpu-metrics-exporter/pkg/gpumetrics"
 	"go.uber.org/zap"
 )
@@ -15,13 +16,14 @@ import (
 // to, the collection interval, the build version stamped onto each payload, and
 // a logger.
 type GpuMetricsExporterConfig struct {
-	ServerPort     int
-	Log            *zap.Logger
-	TickPeriod     time.Duration
-	Version        string
-	NvmlLibPath    string
-	InstanceIDPath string
-	HostRoot       string
+	ServerPort        int
+	Log               *zap.Logger
+	TickPeriod        time.Duration
+	Version           string
+	NvmlLibPath       string
+	InstanceIDPath    string
+	HostRoot          string
+	UpdateMetricsPath string
 }
 
 // GpuMetricsExporter periodically collects GPU metrics via NVML and ships them
@@ -79,6 +81,7 @@ type GpuMetricsExporter struct {
 	// nvidiaDriverVersionPath is where the NVIDIA kernel module reports its
 	// version, swappable in tests.
 	nvidiaDriverVersionPath string
+	updateMetrics           updatemetrics.Store
 }
 
 const (
@@ -121,6 +124,9 @@ func NewGpuMetricsExporter(config GpuMetricsExporterConfig) *GpuMetricsExporter 
 	if config.InstanceIDPath == "" {
 		config.InstanceIDPath = cloudInitInstanceIDFilePath
 	}
+	if config.UpdateMetricsPath == "" {
+		config.UpdateMetricsPath = updatemetrics.DefaultPath
+	}
 
 	e := &GpuMetricsExporter{
 		queryMetricsTicker:      time.NewTicker(tickPeriod),
@@ -128,6 +134,7 @@ func NewGpuMetricsExporter(config GpuMetricsExporterConfig) *GpuMetricsExporter 
 		metricsQueue:            make(chan *gpumetrics.GpuMetrics, metricsQueueCapacity),
 		config:                  config,
 		nvidiaDriverVersionPath: nvidiaDriverVersionFile,
+		updateMetrics:           updatemetrics.New(config.UpdateMetricsPath),
 	}
 	// NVML lifecycle defaults; tests swap these to drive the
 	// failure/retry/recovery paths without a GPU.
