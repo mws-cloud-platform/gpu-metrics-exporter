@@ -12,10 +12,19 @@ func sampleGpuMetrics() *GpuMetrics {
 	m := NewGpuMetrics()
 	m.Source = GpuMetricsSource{VsockClientID: 42, InstanceID: "i-abc123"}
 	m.ExporterInfo = ExporterInfo{
-		Seqno: 7, Timestamp: 1700000000, Version: "2026.06.08-2", StartTime: 1699999000,
+		Seqno: 7, Timestamp: 1700000000, Version: "2026.06.08-2", StartTime: 1699999000, UptimeSeconds: 1000,
 		InitNVMLError: "", GetDeviceCountError: "", ReadInstanceIDError: "",
 		SendMetricsErrorCount: 3, SendMetricsLastError: "boom",
 		ReadNvidiaDriverVersionError: "no NVRM version line",
+	}
+	m.UpdateInfo = UpdateInfo{
+		VersionCheckAttempts: 11, VersionCheckErrors: 2,
+		UpdateAttempts: 10, UpdateErrors: 3,
+		DownloadAttempts: 8, DownloadErrors: 2,
+		InstallAttempts: 6, InstallErrors: 1,
+		LastAttemptTime: 1699999999, LastUpdateTime: 1699999900,
+		LastHostVersion: "2026.12.10-2", LastUpdateVersion: "2026.12.10-1",
+		LastError: "download failed", ReadError: "state unreadable",
 	}
 	m.NvFabricManagerStatus = NvFabricManagerStatus{Active: true, Enabled: true, NotDegraded: true}
 	m.XIDErrors = XIDErrors{XIDErrors: []string{"Xid 79 on GPU 0", "SXid 13"}, DroppedCount: 4, KernelLogLostCount: 9}

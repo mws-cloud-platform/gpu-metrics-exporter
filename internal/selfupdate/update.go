@@ -17,8 +17,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
+	"go.mws.cloud/gpu-metrics-exporter/internal/updatemetrics"
 	"go.mws.cloud/gpu-metrics-exporter/pkg/exporterupdate"
+	"go.mws.cloud/gpu-metrics-exporter/pkg/gpumetrics"
 	"golang.org/x/sys/unix"
 )
 
@@ -82,12 +85,14 @@ type Updater struct {
 	serviceAccountDir string
 	tempDir           string
 	lockPath          string
+	metrics           gpumetrics.UpdateInfo
+	sendMetrics       func(gpumetrics.UpdateInfo) error
 }
 
 // New returns an Updater for this machine. selfVersion is the running
 // binary's version. serverPort is the existing host metrics/update vsock port.
 func New(selfVersion string, serverPort int) *Updater {
-	return &Updater{
+	u := &Updater{
 		self:              selfVersion,
 		source:            exporterupdate.NewClient(nil, serverPort),
 		cmd:               execCommander{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr},
@@ -100,16 +105,66 @@ func New(selfVersion string, serverPort int) *Updater {
 		serviceAccountDir: "/var/run/secrets/kubernetes.io/serviceaccount",
 		lockPath:          lockPath,
 	}
+	u.sendMetrics = updatemetrics.New(updatemetrics.DefaultPath).Add
+	return u
+}
+
+func (u *Updater) recordMetrics(change func(*gpumetrics.UpdateInfo)) {
+	change(&u.metrics)
+}
+
+func (u *Updater) reportMetrics() {
+	if u.sendMetrics != nil {
+		if err := u.sendMetrics(u.metrics); err != nil {
+			u.printf("could not report update metrics: %v\n", err)
+		}
+	}
 }
 
 // Update checks the host for a newer package and, unless CheckOnly, installs it.
-func (u *Updater) Update(ctx context.Context) error {
+func (u *Updater) Update(ctx context.Context) (retErr error) {
 	if u.inKubernetes() {
 		return errKubernetes
 	}
 	if u.Auto && (u.Force || u.CheckOnly) {
 		return errors.New("an automatic update takes neither -force nor -check")
 	}
+
+	stage := "update"
+	installed := ""
+	u.metrics = gpumetrics.UpdateInfo{}
+	u.recordMetrics(func(m *gpumetrics.UpdateInfo) {
+		m.LastAttemptTime = time.Now().UTC().Unix()
+		if !u.CheckOnly {
+			m.UpdateAttempts++
+		}
+	})
+	defer func() {
+		u.recordMetrics(func(m *gpumetrics.UpdateInfo) {
+			if retErr == nil {
+				m.LastError = ""
+				if installed != "" {
+					m.LastUpdateVersion = installed
+					m.LastUpdateTime = time.Now().UTC().Unix()
+				}
+				return
+			}
+			m.LastError = retErr.Error()
+			if !u.CheckOnly {
+				m.UpdateErrors++
+			}
+			switch stage {
+			case "version":
+				m.VersionCheckErrors++
+			case "download":
+				m.DownloadErrors++
+			case "install":
+				m.InstallErrors++
+			}
+		})
+		u.reportMetrics()
+	}()
+
 	if !u.CheckOnly {
 		if err := u.checkHost("gpu-metrics-exporter update"); err != nil {
 			return err
@@ -144,6 +199,8 @@ func (u *Updater) Update(ctx context.Context) error {
 		}
 	}
 
+	stage = "version"
+	u.recordMetrics(func(m *gpumetrics.UpdateInfo) { m.VersionCheckAttempts++ })
 	candidate, err := u.source.GetMetadata(ctx)
 	if err != nil {
 		return err
@@ -155,6 +212,8 @@ func (u *Updater) Update(ctx context.Context) error {
 	if err != nil || !latest.IsRelease() {
 		return fmt.Errorf("the host package version %q is not a release version (YYYY.MM.DD-N)", candidate.Version)
 	}
+	u.recordMetrics(func(m *gpumetrics.UpdateInfo) { m.LastHostVersion = candidate.Version })
+	stage = "update"
 	u.printf("host package: %s (%d bytes)\n", candidate.Version, candidate.Size)
 
 	newer := false
@@ -207,6 +266,8 @@ func (u *Updater) Update(ctx context.Context) error {
 	}
 	// Verify at the install boundary too, independently of the transport's own
 	// checks: every packageSource must meet the same integrity contract.
+	stage = "download"
+	u.recordMetrics(func(m *gpumetrics.UpdateInfo) { m.DownloadAttempts++ })
 	h := sha256.New()
 	downloadErr := u.source.Download(ctx, candidate, io.MultiWriter(f, h))
 	fi, statErr := f.Stat()
@@ -230,11 +291,14 @@ func (u *Updater) Update(ctx context.Context) error {
 	if err := u.checkPackage(path, candidate.Version); err != nil {
 		return err
 	}
+	stage = "update"
 	if err := ctx.Err(); err != nil {
 		return err // interrupted before anything changed
 	}
 
 	// From here on, a failure may have changed the system.
+	stage = "install"
+	u.recordMetrics(func(m *gpumetrics.UpdateInfo) { m.InstallAttempts++ })
 	u.printf("installing: dpkg -i %s\n", name)
 	if err := u.cmd.attached("dpkg", "-i", path); err != nil {
 		return &InstallError{fmt.Errorf("%w; see `dpkg --audit` and `systemctl status %s`", err, serviceName)}
@@ -249,6 +313,7 @@ func (u *Updater) Update(ctx context.Context) error {
 	if err != nil {
 		return &InstallError{err}
 	}
+	installed = candidate.Version
 	u.printf("updated %s -> %s; %s: %s\n", current, candidate.Version, serviceName, after)
 	return nil
 }

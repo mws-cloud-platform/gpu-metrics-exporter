@@ -16,19 +16,7 @@ import (
 
 var version string
 
-const (
-	exporterDebPathEnv = "GPU_METRICS_RECEIVER_EXPORTER_DEB"
-	exporterVersionEnv = "GPU_METRICS_RECEIVER_EXPORTER_VERSION"
-)
-
-func exporterUpdateConfig(getenv func(string) string) (string, string, error) {
-	path := getenv(exporterDebPathEnv)
-	version := getenv(exporterVersionEnv)
-	if (path == "") != (version == "") {
-		return "", "", fmt.Errorf("%s and %s must be set together", exporterDebPathEnv, exporterVersionEnv)
-	}
-	return path, version, nil
-}
+const exporterDebPathEnv = "GPU_METRICS_RECEIVER_EXPORTER_DEB"
 
 func main() {
 	port := flag.Int("listenPort", 1234, "listen vsock port")
@@ -41,11 +29,7 @@ func main() {
 		os.Exit(0)
 	}
 
-	debPath, debVersion, err := exporterUpdateConfig(os.Getenv)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Configuration error: %v\n", err)
-		os.Exit(1)
-	}
+	debPath := os.Getenv(exporterDebPathEnv)
 
 	logger, err := log.NewLogger(*logLevel)
 	if err != nil {
@@ -53,12 +37,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := run(logger, *port, debPath, debVersion); err != nil {
+	if err := run(logger, *port, debPath); err != nil {
 		logger.Fatal("Run", zap.Error(err))
 	}
 }
 
-func run(logger *zap.Logger, port int, debPath, debVersion string) error {
+func run(logger *zap.Logger, port int, debPath string) error {
 	defer func() { _ = logger.Sync() }()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -69,6 +53,5 @@ func run(logger *zap.Logger, port int, debPath, debVersion string) error {
 		Log:             logger,
 		MetricsConsumer: gpumetricsreceiver.NewGpuMetricsLogConsumer(logger),
 		ExporterDebPath: debPath,
-		ExporterVersion: debVersion,
 	}).Run(ctx)
 }

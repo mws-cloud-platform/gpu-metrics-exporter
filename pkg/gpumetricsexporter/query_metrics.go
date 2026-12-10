@@ -289,11 +289,20 @@ func (e *GpuMetricsExporter) queryMetrics() (*gpumetrics.GpuMetrics, error) {
 		metrics.NvidiaDriverVersion = version
 	}
 
+	now := time.Now().UTC()
 	metrics.ExporterInfo.Seqno = e.seqno.Add(1)
-	metrics.ExporterInfo.Timestamp = time.Now().UTC().Unix()
+	metrics.ExporterInfo.Timestamp = now.Unix()
 	metrics.ExporterInfo.Version = e.config.Version
 	metrics.ExporterInfo.StartTime = e.startTime
+	if e.startTime > 0 && now.Unix() > e.startTime {
+		metrics.ExporterInfo.UptimeSeconds = now.Unix() - e.startTime
+	}
 	metrics.ExporterInfo.InitNVMLError = e.initNVMLError
+	if updateInfo, err := e.updateMetrics.Read(); err != nil {
+		metrics.UpdateInfo.ReadError = err.Error()
+	} else {
+		metrics.UpdateInfo = updateInfo
+	}
 	// These two are written by the send goroutine under lastMetricsMu; read
 	// them under the same lock to avoid a torn int64 / string race.
 	e.lastMetricsMu.RLock()

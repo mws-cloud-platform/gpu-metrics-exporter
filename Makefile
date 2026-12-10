@@ -9,7 +9,7 @@ VERSION     ?= $(shell git describe --tags --always 2>/dev/null || echo "")
 # Pinned so `make lint` and CI run byte-identical checks. Must be built with a Go
 # toolchain >= go.mod's `go` directive; the Debian image (not -alpine) is required
 # because go-nvml is cgo and needs a C compiler.
-GOLANGCI_IMAGE ?= golangci/golangci-lint:v2.13.1
+GOLANGCI_IMAGE ?= golangci/golangci-lint:v2.15.0
 # pci-attest signing (scripts/sign-elf.py). ATTEST_VERSION is the monotonic
 # release number signed into the manifest: the host refuses anything below its
 # min-version. It comes from the ATTEST_VERSION file, so a release signs with

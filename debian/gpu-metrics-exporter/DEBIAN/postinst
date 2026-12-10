@@ -1,5 +1,10 @@
 #!/bin/sh
 set -e
+state=/var/lib/gpu-metrics-exporter/update-metrics.json
+if [ "$1" = configure ] && [ ! -e "$state" ]; then
+	mkdir -p "$(dirname "$state")"
+	: >"$state"
+fi
 systemctl daemon-reload
 systemctl enable gpu-metrics-exporter
 systemctl start gpu-metrics-exporter

@@ -16,9 +16,12 @@ The script builds two package versions from the **current working tree**, then:
 4. Verifies the installed and running versions, the binary SHA-256, the service
    state, the disabled timer state, and a second `already up to date` check.
 5. Waits for receiver-side confirmation that metrics from the updated process
-   were decoded and passed to the consumer.
+   were decoded and passed to the consumer, including persistent update
+   counters, both update versions and non-zero exporter uptime.
 6. Floods metrics and `GET_VERSION` requests from the guest, verifies both rate
    limits, and verifies that both paths recover after token refill.
+7. Verifies that the installer creates an empty update-metrics file, the upgrade
+   preserves its counters, and package removal deletes the file.
 
 No NVIDIA GPU is required. NVML errors are expected in the VM and do not prevent
 the transport or update checks. The packages are unsigned, so the pci-attest

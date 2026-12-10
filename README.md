@@ -51,6 +51,24 @@ Source code location: `cmd/gpu-metrics-receiver` and `pkg/gpumetricsreceiver`.
 The GPU metrics collector should convert CID into VMID, for example by parsing
 and searching in running qemu command lines.
 
+`GpuMetricsReceiverConfig` also accepts optional `OnConnectionOpen`,
+`OnConnectionData` and `OnConnectionClose` callbacks for external logging or
+connection accounting. Each has the signature `func(*GpuMetricsReceiver,
+ConnectionEvent)`, so the external component also gets the serving receiver.
+The event contains:
+
+| Field | Description |
+| --- | --- |
+| `CID` | Peer VM CID |
+| `Channel` | `unknown` before the first frame, then `metrics` or `update` |
+| `DataSize` | Current inbound payload size in bytes, excluding frame headers; zero for open/close |
+| `TotalBytes` | Total inbound payload bytes on the connection, including the current data event |
+
+Open has the `unknown` channel and zero sizes. Close carries the final channel
+and total. Callbacks run synchronously on each connection's goroutine, so they
+must not block indefinitely and must be safe for concurrent use by different
+connections. Any callback may be left nil.
+
 Guests are less trusted than the host, so the receiver bounds what one can
 consume. `GpuMetricsReceiverConfig` exposes these limits, each defaulted when
 left at zero:
@@ -82,29 +100,41 @@ Repeated ranges consume the same budget. Terminal errors are written before the
 server waits, with a bounded read deadline, for the client to close. The per-CID
 rate limits bound this work across reconnects as well.
 
-The same listener also serves exporter updates. To enable that path, set both
-environment variables on the receiver:
+The same listener also serves exporter updates. To enable that path, set the
+package path on the receiver:
 
 ```text
 GPU_METRICS_RECEIVER_EXPORTER_DEB=/packages/gpu-metrics-exporter_2026.11.24-1_amd64.deb
-GPU_METRICS_RECEIVER_EXPORTER_VERSION=2026.11.24-1
 ```
 
-The receiver runs no external commands and never invokes `dpkg-deb`, so this
-also works in a minimal pod with the package mounted read-only. The operator
-supplies the version through the second variable. At startup the receiver opens
-the regular file, checks that it is no larger than 64 MiB, and calculates its
-SHA-256. Guests get that version, size and digest, then verify the downloaded
-package's control file themselves. The updater recomputes size and SHA-256 at
-the install boundary independently of the transport client, so every package
-source is held to the same integrity contract. A mismatch between the environment version
-and the package is therefore rejected before installation.
+The receiver reads the version directly from the package's control file with
+`pault.ag/go/debian/deb`. It runs no external commands and never invokes
+`dpkg-deb`, so this also works in a minimal pod with the package mounted
+read-only. At startup the receiver opens the regular file, checks that it is no
+larger than 64 MiB, and calculates its SHA-256. Guests get that version, size
+and digest, then verify the downloaded package's control file themselves. The
+updater recomputes size and SHA-256 at the install boundary independently of
+the transport client, so every package source is held to the same integrity
+contract.
 
 The open file, metadata and digest form one snapshot. Replace the package path
 atomically and restart the receiver to publish another version; in-place edits
-or an environment change do not reload it. If both variables are empty, metrics
+or an environment change do not reload it. If the variable is empty, metrics
 work normally and update requests receive an explicit "unavailable" error.
-Setting only one is a startup configuration error.
+
+`SetUpdatePackage(debPath)` swaps the served package at runtime
+without restarting the receiver or closing the listener — the host agent wires
+it to its update-enable flag, so toggling the flag needs no pod restart. An
+empty path disables updates again; a package that cannot be opened is an error
+and leaves the previous package serving. The
+swap reaches update connections that classify their first frame after it: a
+download already in flight finishes on the package it started with, and the
+replaced package is closed once its last in-flight connection ends, so
+toggling the flag back and forth cannot pile up open packages. Once the
+receiver has served and stopped, `SetUpdatePackage` refuses until the next
+`Run`: the swap could not take effect (every `Run` resets the served package
+to the config baseline) and its package would stay open with nothing to close
+it.
 
 ### Attested channel (pci-attest)
 The exporter also hands every payload to the QEMU `pci-attest` device (PCI id
@@ -163,6 +193,7 @@ counter (`sbe_pages`, `correctable`, …), which every payload carries in full;
 | `source.instance_id` | Cloud-init instance ID (read from `/var/lib/cloud/data/instance-id`) |
 | `nvidia_driver_version` | Version of the loaded NVIDIA kernel module (e.g. `550.54.15`), read from `/proc/driver/nvidia/version`. It comes from the module rather than NVML, so it is there on a tick whose NVML init failed, and unlike `gpu_info[].driver_version` it is not something the library `nvml_library` measures reports about itself. Empty when it could not be read — `exporter_info.read_nvidia_driver_version_error` says why; empty with no error means an exporter that predates the field |
 | `gpu_device_count` | Number of NVIDIA GPUs detected |
+| `update_info` | Persistent self-update counters, versions and last error (see [Update telemetry](#update-telemetry-update_info)) |
 
 ### Wire format versioning
 
@@ -216,12 +247,40 @@ When changing the format:
 | `timestamp` | Collection time, Unix UTC seconds |
 | `version` | Exporter build version |
 | `start_time` | Exporter process start time, Unix UTC seconds |
+| `uptime_seconds` | Seconds since `start_time`; zero before the process run starts or if the clock is behind it |
 | `init_nvml_error` | Error from NVML initialization, empty on success. A driver/library version mismatch — driver packages upgraded with the reboot still pending, say — is reported here while everything else keeps shipping, and `nvidia_driver_version` and `nvml_library.path` carry the module's and the library's versions. The exporter restarts itself on one only when that would load another library: the module was reloaded under it after an upgrade |
 | `get_device_count_error` | Error from `DeviceGetCount`, empty on success |
 | `read_instance_id_error` | Error reading the instance ID, empty on success |
 | `read_nvidia_driver_version_error` | Error reading `/proc/driver/nvidia/version`, empty on success. The file exists only while the NVIDIA kernel module is loaded |
 | `send_metrics_error_count` | Running total of send failures since start |
 | `send_metrics_last_error` | Last send failure message; cleared on the next successful send, so non-empty means the channel is broken *now* |
+
+### Update telemetry (`update_info`)
+
+The updater runs as a separate process, so it accumulates one command's telemetry
+and atomically merges it into `/var/lib/gpu-metrics-exporter/update-metrics.json`
+under a lock. The exporter reads that snapshot on every tick. Counters survive
+exporter restarts, reboots and package upgrades. The package installer creates an
+empty file if none exists; removing or purging the package deletes it, while an
+upgrade preserves it. A telemetry write failure is printed by the updater but
+never fails the update itself.
+
+| Field | Description |
+| --- | --- |
+| `version_check_attempts_total` | Host metadata requests, including `update -check` |
+| `version_check_errors_total` | Failed host metadata requests or invalid returned version/size |
+| `update_attempts_total` | Non-check update command attempts, including runs that find nothing to install |
+| `update_errors_total` | Failed non-check update commands |
+| `download_attempts_total` | Package downloads started |
+| `download_errors_total` | Download, size, digest or downloaded-control-file failures |
+| `install_attempts_total` | `dpkg -i` attempts |
+| `install_errors_total` | Install or post-install service/version restoration failures |
+| `last_attempt_time` | Last update or version-check attempt, Unix UTC seconds |
+| `last_update_time` | Last successful package installation, Unix UTC seconds |
+| `last_host_version` | Last valid package version returned by the host |
+| `last_update_version` | Last successfully installed package version |
+| `last_error` | Last update/version-check error; cleared after a successful command |
+| `read_error` | Error reading the persistent snapshot in the exporter; empty on success |
 
 ### Fabric manager (`nv_fabric_manager_status`)
 
@@ -623,8 +682,8 @@ Each run's output is in `journalctl -u gpu-metrics-exporter-update`.
 Auto-update follows the package configured on each host, not GitHub's *latest*
 release. Publishing a GitHub Release still produces the signed artifacts but
 does not itself roll them out. To roll out a version, atomically place its
-`.deb` at the configured host path, set `GPU_METRICS_RECEIVER_EXPORTER_VERSION`
-to that release version, and restart the receiver. Each VM with auto-update on
+`.deb` at the configured host path and restart the receiver. The receiver reads
+the release version from the package itself. Each VM with auto-update on
 then picks it up within about 9 hours. The announced version must be a release
 version (`YYYY.MM.DD-N`), not a prerelease or development build.
 

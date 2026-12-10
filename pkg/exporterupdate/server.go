@@ -21,6 +21,10 @@ type Server struct {
 	// the connection after a terminal response, before package data is read.
 	AllowRequest func() bool
 
+	// OnData is called with the payload size of every request frame, including
+	// the first frame supplied to Serve. It runs synchronously on Serve's goroutine.
+	OnData func(int)
+
 	// Zero values use defaults sized for one maximum-size package using client
 	// chunks. Tests lower them to exercise the limits without large transfers.
 	maxRequests  int
@@ -45,6 +49,9 @@ func (s *Server) Serve(conn *common.VsockConn, first []byte, readTimeout, writeT
 	var readBytes uint64
 	data := first
 	for {
+		if s.OnData != nil {
+			s.OnData(len(data))
+		}
 		req, err := ParseRequest(data)
 		if err != nil {
 			resp := Response{Status: StatusBadRequest, Payload: errorPayload(err)}
