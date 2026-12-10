@@ -51,6 +51,24 @@ Source code location: `cmd/gpu-metrics-receiver` and `pkg/gpumetricsreceiver`.
 The GPU metrics collector should convert CID into VMID, for example by parsing
 and searching in running qemu command lines.
 
+`GpuMetricsReceiverConfig` also accepts optional `OnConnectionOpen`,
+`OnConnectionData` and `OnConnectionClose` callbacks for external logging or
+connection accounting. Each has the signature `func(*GpuMetricsReceiver,
+ConnectionEvent)`, so the external component also gets the serving receiver.
+The event contains:
+
+| Field | Description |
+| --- | --- |
+| `CID` | Peer VM CID |
+| `Channel` | `unknown` before the first frame, then `metrics` or `update` |
+| `DataSize` | Current inbound payload size in bytes, excluding frame headers; zero for open/close |
+| `TotalBytes` | Total inbound payload bytes on the connection, including the current data event |
+
+Open has the `unknown` channel and zero sizes. Close carries the final channel
+and total. Callbacks run synchronously on each connection's goroutine, so they
+must not block indefinitely and must be safe for concurrent use by different
+connections. Any callback may be left nil.
+
 Guests are less trusted than the host, so the receiver bounds what one can
 consume. `GpuMetricsReceiverConfig` exposes these limits, each defaulted when
 left at zero:

@@ -16,6 +16,24 @@ import (
 	"go.uber.org/zap"
 )
 
+type ConnectionChannel string
+
+const (
+	ConnectionChannelUnknown ConnectionChannel = "unknown"
+	ConnectionChannelMetrics ConnectionChannel = "metrics"
+	ConnectionChannelUpdate  ConnectionChannel = "update"
+)
+
+// ConnectionEvent describes an accepted connection or one inbound payload.
+// DataSize is zero for open/close events. TotalBytes is the sum of inbound
+// payload sizes received on this connection, including the current data event.
+type ConnectionEvent struct {
+	CID        uint32
+	Channel    ConnectionChannel
+	DataSize   int
+	TotalBytes int64
+}
+
 // GpuMetricsReceiverConfig configures the receiver: the vsock port to listen
 // on, a logger, the consumer that receives each decoded metrics payload, and
 // resource limits bounding untrusted guest connections.
@@ -43,6 +61,11 @@ type GpuMetricsReceiverConfig struct {
 	WriteTimeout            time.Duration
 	MetricsPerSecond        int
 	UpdateRequestsPerSecond int
+	// Connection callbacks are optional and run synchronously on the goroutine
+	// serving that connection. Different connections invoke them concurrently.
+	OnConnectionOpen  func(*GpuMetricsReceiver, ConnectionEvent)
+	OnConnectionData  func(*GpuMetricsReceiver, ConnectionEvent)
+	OnConnectionClose func(*GpuMetricsReceiver, ConnectionEvent)
 	// ExporterDebPath enables host-side package updates. Its version is read
 	// from the package control file. Empty serves metrics only.
 	ExporterDebPath string
@@ -256,6 +279,26 @@ func (r *GpuMetricsReceiver) handleConnection(conn *common.VsockConn) {
 // serveFrames is separated from peer-address lookup and teardown so tests can
 // exercise both protocol paths with a real CID over an AF_UNIX socketpair.
 func (r *GpuMetricsReceiver) serveFrames(conn *common.VsockConn, cid uint32) {
+	channel := ConnectionChannelUnknown
+	var totalBytes int64
+	event := func(dataSize int) ConnectionEvent {
+		return ConnectionEvent{CID: cid, Channel: channel, DataSize: dataSize, TotalBytes: totalBytes}
+	}
+	if callback := r.config.OnConnectionOpen; callback != nil {
+		callback(r, event(0))
+	}
+	defer func() {
+		if callback := r.config.OnConnectionClose; callback != nil {
+			callback(r, event(0))
+		}
+	}()
+	onData := func(size int) {
+		totalBytes += int64(size)
+		if callback := r.config.OnConnectionData; callback != nil {
+			callback(r, event(size))
+		}
+	}
+
 	r.log.Info("exporter connected", zap.Any("remote", conn.RemoteAddr()))
 
 	firstFrame := true
@@ -283,11 +326,14 @@ func (r *GpuMetricsReceiver) serveFrames(conn *common.VsockConn, cid uint32) {
 		}
 
 		if firstFrame && exporterupdate.IsRequestFrame(data) {
+			channel = ConnectionChannelUpdate
 			if cid < 3 {
+				onData(len(data))
 				r.log.Error("unexpected update clientID", zap.Uint32("clientID", cid))
 				break
 			}
 			server, entry := r.snapshotUpdateServer()
+			server.OnData = onData
 			if r.updateLimiter != nil {
 				server.AllowRequest = func() bool { return r.updateLimiter.allow(cid) }
 			}
@@ -303,6 +349,8 @@ func (r *GpuMetricsReceiver) serveFrames(conn *common.VsockConn, cid uint32) {
 			break
 		}
 		firstFrame = false
+		channel = ConnectionChannelMetrics
+		onData(len(data))
 
 		if !r.processFrame(cid, data) {
 			break
