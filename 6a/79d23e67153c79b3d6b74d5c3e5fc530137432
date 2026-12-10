@@ -1,0 +1,22 @@
+CLAUDE.md
+  h_d33db7ba7b3152 190-191
+README.md
+  h_d33db7ba7b3152 54-71
+pkg/exporterupdate/server.go
+  h_d33db7ba7b3152 24-27,52-54
+pkg/gpumetricsreceiver/connection_events_test.go
+  h_d33db7ba7b3152 1-146
+pkg/gpumetricsreceiver/receiver.go
+  h_d33db7ba7b3152 19-36,64-68,282-301,329,331,336,352-353
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6a79d23e67153c79b3d6b74d5c3e5fc530137432",
+  "prompts": {},
+  "humans": {
+    "h_d33db7ba7b3152": {
+      "author": "Andrey Smetanin <irqlevel@gmail.com>"
+    }
+  }
+}
