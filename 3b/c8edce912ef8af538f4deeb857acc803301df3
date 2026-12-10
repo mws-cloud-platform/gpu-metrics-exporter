@@ -1,0 +1,42 @@
+CLAUDE.md
+  h_d33db7ba7b3152 182
+README.md
+  h_d33db7ba7b3152 178,232,240-266
+debian/gpu-metrics-exporter/DEBIAN/postinst
+  h_d33db7ba7b3152 3-7
+debian/gpu-metrics-exporter/DEBIAN/postrm
+  h_d33db7ba7b3152 4-8,10-11
+internal/selfupdate/update.go
+  h_d33db7ba7b3152 20,22,24,88-89,95,108-121,125,132-167,202-203,215-216,269-270,294,300-301,316
+internal/selfupdate/update_test.go
+  h_d33db7ba7b3152 20,22,353,1076-1194
+internal/updatemetrics/store.go
+  h_d33db7ba7b3152 1-116
+internal/updatemetrics/store_test.go
+  h_d33db7ba7b3152 1-71
+pkg/gpumetrics/metrics.go
+  h_d33db7ba7b3152 267-285,288,294,392
+pkg/gpumetrics/wire_test.go
+  h_d33db7ba7b3152 15,20-28
+pkg/gpumetricsexporter/exporter.go
+  h_d33db7ba7b3152 10,19-26,84,127-129,137
+pkg/gpumetricsexporter/query_metrics.go
+  h_d33db7ba7b3152 292,294,297-299,301-305
+pkg/gpumetricsexporter/query_metrics_test.go
+  h_d33db7ba7b3152 5,13-14,348-390
+tests/e2e/README.md
+  h_d33db7ba7b3152 19-20,23-24
+tests/e2e/run.sh
+  h_d33db7ba7b3152 237,270-298,333-336
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3bc8edce912ef8af538f4deeb857acc803301df3",
+  "prompts": {},
+  "humans": {
+    "h_d33db7ba7b3152": {
+      "author": "Andrey Smetanin <irqlevel@gmail.com>"
+    }
+  }
+}
