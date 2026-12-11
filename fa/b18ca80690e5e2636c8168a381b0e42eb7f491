@@ -1,0 +1,22 @@
+README.md
+  h_d33db7ba7b3152 414-415
+pkg/gpumetrics/metrics.go
+  h_d33db7ba7b3152 148
+pkg/gpumetrics/wire_test.go
+  h_d33db7ba7b3152 55
+pkg/gpumetricsexporter/pci_test.go
+  h_d33db7ba7b3152 1-82
+pkg/gpumetricsexporter/query_metrics.go
+  h_d33db7ba7b3152 9,512-529,535-538,541-545
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fab18ca80690e5e2636c8168a381b0e42eb7f491",
+  "prompts": {},
+  "humans": {
+    "h_d33db7ba7b3152": {
+      "author": "Andrey Smetanin <irqlevel@gmail.com>"
+    }
+  }
+}
