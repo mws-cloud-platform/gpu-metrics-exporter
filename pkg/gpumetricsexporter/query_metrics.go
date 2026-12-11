@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -508,18 +509,40 @@ func (e *GpuMetricsExporter) collectFanSpeed(device nvml.Device, info *gpumetric
 	}
 }
 
+func pciFunction(pciInfo nvml.PciInfo) (uint, bool) {
+	for _, busID := range [][]uint8{pciInfo.BusId[:], pciInfo.BusIdLegacy[:]} {
+		if i := slices.Index(busID, 0); i >= 0 {
+			busID = busID[:i]
+		}
+		address := string(busID)
+		dot := strings.LastIndexByte(address, '.')
+		if dot < 0 {
+			continue
+		}
+		function, err := strconv.ParseUint(address[dot+1:], 16, 3)
+		if err == nil {
+			return uint(function), true
+		}
+	}
+	return 0, false
+}
+
 func (e *GpuMetricsExporter) collectPCIInfo(device nvml.Device, info *gpumetrics.GPUInfo) {
 	pciInfo, ret := device.GetPciInfo()
 	if ret != nvml.SUCCESS {
 		return
 	}
+	function, ok := pciFunction(pciInfo)
+	if !ok {
+		return
+	}
 
-	// Fix: Use the correct BusID format with domain included
 	info.PCI = gpumetrics.PCIInfo{
-		BusID:  fmt.Sprintf("%04x:%02x:%02x.%x", pciInfo.Domain, pciInfo.Bus, pciInfo.Device, 0),
-		Domain: uint(pciInfo.Domain),
-		Bus:    uint(pciInfo.Bus),
-		Device: uint(pciInfo.Device),
+		BusID:    fmt.Sprintf("%04x:%02x:%02x.%x", pciInfo.Domain, pciInfo.Bus, pciInfo.Device, function),
+		Domain:   uint(pciInfo.Domain),
+		Bus:      uint(pciInfo.Bus),
+		Device:   uint(pciInfo.Device),
+		Function: function,
 	}
 
 	// Get current PCIe link info
