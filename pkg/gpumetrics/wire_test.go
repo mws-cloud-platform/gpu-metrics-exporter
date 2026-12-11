@@ -52,7 +52,7 @@ func sampleGpuMetrics() *GpuMetrics {
 			Clocks:   GPUClocks{Graphics: 1095, Memory: 1593, SM: 1095},
 			FanSpeed: 0,
 			PCI: PCIInfo{
-				BusID: "0000:01:00.0", Domain: 0, Bus: 1, Device: 0,
+				BusID: "0000:01:00.7", Domain: 0, Bus: 1, Device: 0, Function: 7,
 				PCIGen: 5, LinkWidth: 16, MaxPCIGen: 5, MaxLinkWidth: 16,
 				TxThroughput: 1234, RxThroughput: 4321,
 			},

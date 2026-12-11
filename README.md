@@ -411,8 +411,8 @@ zero when the device handle cannot be opened.
 
 | Field | Description |
 | --- | --- |
-| `pci_info.bus_id` | PCI bus ID, formatted `domain:bus:device.function` |
-| `pci_info.domain`, `bus`, `device` | PCI location components |
+| `pci_info.bus_id` | Guest PCI bus ID, formatted `domain:bus:device.function` |
+| `pci_info.domain`, `bus`, `device`, `function` | Guest PCI location components; `function` is read from NVML's full bus ID |
 | `pci_info.pci_generation` | Current PCIe link generation |
 | `pci_info.link_width_current` | Current PCIe link width |
 | `pci_info.max_pci_generation` | Maximum supported PCIe generation |

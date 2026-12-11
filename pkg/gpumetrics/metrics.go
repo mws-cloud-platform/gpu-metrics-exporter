@@ -145,6 +145,7 @@ type PCIInfo struct {
 	Domain       uint   `json:"domain"`
 	Bus          uint   `json:"bus"`
 	Device       uint   `json:"device"`
+	Function     uint   `json:"function"`
 	PCIGen       uint   `json:"pci_generation"`
 	LinkWidth    uint   `json:"link_width_current"`
 	MaxPCIGen    uint   `json:"max_pci_generation"`
